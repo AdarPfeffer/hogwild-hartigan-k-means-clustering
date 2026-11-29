@@ -4,6 +4,9 @@ c Adds, WITHOUT changing the kmns/optra/qtran signatures (so the legacy C driver
 c unaffected): a live-set toggle (g_uselive) and a warning-verbosity flag (g_verbose),
 c both in common /hgn_cfg/, plus two run outputs (g_niter, g_postinit, common /hgn_out/)
 c set inside kmns. All accessed from Python ctypes via the tiny subroutines below.
+c Stage timers: g_t_optra, g_t_qtran, g_n_qtran and
+c g_optra_last (points visited by the last OPTRA call) in common
+c /hgn_stage/, also set inside kmns; read via hartigan_get_stages.
 c BLOCK DATA defaults g_uselive=1 (so an un-set run reproduces AS-136 exactly) and
 c g_verbose=0 (silent: the max_iters=1 epoch-2 timing replays would otherwise flood
 c stdout with non-convergence warnings; IFAULT=2 is still returned to the caller).
@@ -49,5 +52,23 @@ c
       double precision g_postinit
       common /hgn_out/ g_niter, g_postinit
       out = g_postinit
+      return
+      end
+
+      subroutine hartigan_get_stages ( t_optra, t_qtran, n_qtran,
+     &  n_last )
+      double precision t_optra
+      double precision t_qtran
+      integer n_qtran
+      integer n_last
+      double precision g_t_optra
+      double precision g_t_qtran
+      integer g_n_qtran
+      integer g_optra_last
+      common /hgn_stage/ g_t_optra, g_t_qtran, g_n_qtran, g_optra_last
+      t_optra = g_t_optra
+      t_qtran = g_t_qtran
+      n_qtran = g_n_qtran
+      n_last = g_optra_last
       return
       end

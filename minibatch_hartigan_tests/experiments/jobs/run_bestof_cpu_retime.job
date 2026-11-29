@@ -1,0 +1,223 @@
+#!/bin/bash
+#SBATCH --job-name=bestof-cpu-retime
+#SBATCH --partition=day
+# HARDWARE PIN. Trials are strictly single-threaded, so per-core speed sets the timings: pin one
+# CPU model (AMD EPYC 9655).
+#SBATCH --constraint=cpumodel:9655
+#SBATCH --array=0-9
+#SBATCH --cpus-per-task=64
+#SBATCH --mem=192G
+#SBATCH --time=24:00:00
+#SBATCH --signal=B:TERM@600
+# A requeued task keeps its job id, reads its own part file as "done" and then truncates it
+# (the driver opens --csv with "w"): never requeue automatically -- resubmit by hand instead.
+#SBATCH --no-requeue
+#SBATCH --output=bestof-cpu-retime-%A_%a.out
+
+# CPU runs on an AMD EPYC 9655 (see HARDWARE PIN above): 64 single-threaded workers on one node per task, as in
+# run_bestof_cpu_recpu.job and run_bestof_rpart_cpu.job (64 cpus / 192 GB). No --exclusive: other
+# jobs may share the node (NODE and LOAD are logged per task). Three parts, by array task:
+#
+#   task 0     PART A  the online cells of bestof_cpu_part_19747112_0.csv   ~2,600 cells, 1 shard, ~17-19 h
+#   task 1     PART B  the random_partition CPU arm                        13,500 cells, 1 shard, ~21 h
+#   tasks 2-9  PART C  the cells of the bestof_cpu_fixed_part_21669663_* files  1,536 cells, 8 shards, ~10-19 h each
+#
+# One shard for A and B: a 64-worker pool working through one long queue, so few cells are timed
+# while the pool drains at the end. Part C has few, heavy cells per shard, so it queues them
+# LONGEST FIRST (see PART C) to keep the drain on the cheap ones. (Part times come from a
+# greedy-scheduling model of the table's own timing columns that reproduces job 21669663's logged
+# shard times to within 1.5%.) numba and Fortran are deterministic (same seeds), so the quality
+# columns of every part depend on the code and the conda env, not on the CPU.
+#
+# PART A -- numba_online_ls, fortran_ls and fortran_nols on the random-centroid dataset-cells whose
+#   online rows are in bestof_cpu_part_19747112_0.csv (~2,581 dataset-cells). --resume = the
+#   bestof_cpu_fixed and bestof_cpu_recpu parts, --resume-online = bestof_cpu.csv ONLY, so exactly
+#   those online cells remain. Epoch-2 at R=100. The prefix bestof_cpu_recpu_part_ is
+#   run_bestof_cpu_recpu.job's, so any recpu part already on disk is resumed, not redone. Like
+#   that job it needs the earlier CPU runs' part files, and stops if they are missing.
+#
+# PART B -- the random_partition CPU arm on all 13,500 cells, with the flags of
+#   run_bestof_rpart_cpu.job (numba_online_ls + numba_mb_cert, --grid-only --no-epoch2,
+#   KMEANS_CERT_MAX_ITERS=1000), after a partition-entry gate.
+#
+# PART C -- numba_online_ls, numba_mb_cert, fortran_ls and fortran_nols on the random-centroid
+#   dataset-cells in the bestof_cpu_fixed_part_21669663_* files: d=10000 at every N >= 3838 (all K)
+#   plus (10000, 2378, 16) datasets 64-99, i.e. the whole d=10000, N=10000 block. Flags: no
+#   --grid-only (so p_max is included), --no-epoch2, budget 1,000. --resume = every other
+#   bestof_cpu_fixed part plus this part's own files, --resume-online = bestof_cpu.csv and
+#   bestof_cpu_part_*.csv, so within the d=10000, N >= 2378 region only those cells remain.
+#   ~4,700-7,900 core-h.
+#   ORDER: the driver queues cells in command-line order, so Part C passes N and K DESCENDING
+#   (10000 ... 2378; 16, 8, 4): the headline N = 10000 cells run while all 64 workers are busy and
+#   the pool drains on the cheap N = 2378/3838 cells. Never change this order between submissions
+#   -- the shard slices follow it, and a resubmitted task with a different order would miss cells.
+#
+#   sbatch minibatch_hartigan_tests/experiments/jobs/run_bestof_cpu_retime.job                    # A, B and C
+#   sbatch --array=0,2-9 minibatch_hartigan_tests/experiments/jobs/run_bestof_cpu_retime.job      # A and C (skip B)
+# Submit from the repository root. Re-submittable: --resume skips completed cells in every part. The shard
+# counts are fixed per part in this file, so resubmitting single tasks is safe.
+set -e
+set -o pipefail
+REPO="${REPO:-$HOME/kmeans-paper-repo}"          # ---- EDIT if the repository lives elsewhere ----
+MB="$REPO/minibatch_hartigan_tests"; EXP="$MB/experiments"; DATA="$MB/results/data"
+OUT="$DATA/random_centroid"; OUT_RP="$DATA/random_partition"; LOGS="$MB/results/logs"
+mkdir -p "$OUT" "$OUT_RP"
+cd "$REPO"
+[ -d "$REPO/batch_hartigan_tests/experiments" ] || { echo "ERROR: $REPO/batch_hartigan_tests/experiments missing (mini_batch needs it)"; exit 1; }
+WORKERS=64                                  # fixed on purpose
+TASK="${SLURM_ARRAY_TASK_ID:-0}"
+JOB="${SLURM_ARRAY_JOB_ID:-$SLURM_JOB_ID}"
+if   [ "$TASK" -eq 0 ];                       then PARTN=A; SHARD=0;           NSH=1
+elif [ "$TASK" -eq 1 ];                       then PARTN=B; SHARD=0;           NSH=1
+elif [ "$TASK" -ge 2 ] && [ "$TASK" -le 9 ]; then PARTN=C; SHARD=$((TASK-2)); NSH=8
+else echo "ERROR: unexpected array task '$TASK'"; exit 1; fi
+QUALITY_COLS=nmi_mean,nmi_std,nmi_max,sse_mean,sse_std,sse_min,nmi_at_min_sse,n_iters_mean,n_iters_std,certified_frac,fp_movers_mean
+
+# ---------------- 1. Fortran library (Parts A and C) ---------------------------------
+# flock: tasks share experiments/fortran; make is a no-op once the .so is up to date, and
+# the lock stops two tasks rebuilding it at the same moment.
+if [ "$PARTN" != B ]; then
+    if ! command -v gfortran >/dev/null 2>&1; then
+        for m in GCC gcc foss/2022b gompi/2022b; do
+            if module load "$m" 2>/dev/null && command -v gfortran >/dev/null 2>&1; then
+                echo "loaded module: $m"; break
+            fi
+        done
+    fi
+    command -v gfortran >/dev/null 2>&1 || { echo "ERROR: gfortran not found"; exit 1; }
+    gfortran --version | head -1 || true
+    ( cd "$EXP/fortran" && flock "$EXP/fortran/.make_lib.lock" make lib )
+fi
+
+# ---------------- 2. python env + single-thread pinning (RED LINE) -------------------
+module load miniconda
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate kmeans-jax-gpu
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+       VECLIB_MAXIMUM_THREADS=1 NUMEXPR_NUM_THREADS=1 NUMBA_NUM_THREADS=1
+export JAX_PLATFORMS=cpu          # no GPU on this node; silences the cuInit plugin traceback
+export KMEANS_CERT_MAX_ITERS=1000
+unset KMEANS_SMOKE
+cd "$REPO"
+echo "JOB=$JOB TASK=$TASK PART=$PARTN SHARD=$SHARD/$NSH"; echo "NODE=$(hostname)"
+lscpu | grep -m1 "Model name" || true; echo "LOAD: $(uptime)"
+python -c "import numba, numpy; print('numba', numba.__version__, '| numpy', numpy.__version__)" || true
+md5sum "$EXP/bestof_init_benchmark.py" "$EXP/streamed_hartigan.py" \
+       "$EXP/mini_batch.py" "$EXP/init_schemes.py" \
+       "$EXP/compare_bestof_rows.py" "$EXP/tests/test_live_sets.py" \
+       "$EXP/fortran/as136.f" "$EXP/fortran/hartigan_fortran_ext.f" \
+       "$EXP/fortran/hartigan_fortran_ctypes.py" "$EXP/fortran/libas136.so" \
+       2>/dev/null || true
+
+# ---------------- 3. numba gate ------------------------------------------------------
+python "$EXP/tests/test_live_sets.py"
+
+# ---------------- 4. part-CSV + archive-on-exit --------------------------------------
+case "$PARTN" in
+    A) PART="$OUT/bestof_cpu_recpu_part_${JOB}_${SHARD}.csv";         RUN_DIR="$LOGS/bestof_recpu_${JOB}" ;;
+    B) PART="$OUT_RP/bestof_rpart_cpu_retime_part_${JOB}_${SHARD}.csv";  RUN_DIR="$LOGS/rpart_cpu_retime_${JOB}" ;;
+    C) PART="$OUT/bestof_cpu_retime_part_${JOB}_${SHARD}.csv";        RUN_DIR="$LOGS/bestof_retime_${JOB}" ;;
+esac
+archive() { [ -f "$PART" ] || return 0; mkdir -p "$RUN_DIR"; cp "$PART" "$RUN_DIR"/ 2>/dev/null || true; \
+            echo "archived $PART -> $RUN_DIR"; }
+trap archive EXIT TERM
+
+# =====================================================================================
+if [ "$PARTN" = A ]; then
+# ---------------- 5A. run ------------------------------------------------------------
+echo; echo "=== PART A: online cells, $WORKERS workers, epoch-2 R=100 ==="
+ls "$OUT"/bestof_cpu_fixed_part_*.csv "$OUT/bestof_cpu.csv" >/dev/null 2>&1 || {
+    echo "ERROR: needs the earlier CPU runs' part files (bestof_cpu.csv, bestof_cpu_fixed_part_*.csv) in $OUT."
+    echo "       They define which cells are already done; without them this would compute the whole grid."
+    exit 1; }
+python "$EXP/bestof_init_benchmark.py" --backend-group cpu \
+    --init-scheme random_centroid --workers "$WORKERS" \
+    --impls numba_online_ls,fortran_ls,fortran_nols --repeats-epoch2 100 \
+    --shard "$SHARD" --num-shards "$NSH" \
+    --resume "$OUT/bestof_cpu_fixed_part_*.csv,$OUT/bestof_cpu_recpu_part_*.csv" \
+    --resume-online "$OUT/bestof_cpu.csv" \
+    --csv "$PART"
+archive
+echo; echo "DONE -- Part A -> $PART"
+
+# =====================================================================================
+elif [ "$PARTN" = B ]; then
+# ---------------- 5B. partition-entry gate -------------------------------------------
+# With max_iters=0 no sweeps run, so the labels that come back ARE the starting grouping.
+python -c "
+import sys, numpy as np
+sys.path.insert(0, '$EXP')
+from init_schemes import select_init_centroids, select_init_partition, ASSIGNMENT_SCHEMES
+from streamed_hartigan import run_hartigan_kmeans_ls_timed
+assert 'random_partition' in ASSIGNMENT_SCHEMES
+try:
+    select_init_centroids('random_partition', np.zeros((10,3)), 2, 0)
+    raise SystemExit('FAIL: select_init_centroids served a partition-defined scheme')
+except ValueError:
+    pass
+rng = np.random.default_rng(0)
+for n, d, K in ((600, 40, 6), (565, 1000, 16), (10000, 100, 4)):
+    X = np.ascontiguousarray(rng.normal(size=(n, d)))
+    p = select_init_partition('random_partition', X, K, 4242)
+    pops = np.bincount(p, minlength=K)
+    assert pops.min() >= 1 and pops.max() - pops.min() <= 1, pops
+    _c, l, _lo, _it, _pi = run_hartigan_kmeans_ls_timed(
+        X, np.zeros((K, d)), 0, init_labels=p)
+    assert np.array_equal(l, p), 'algorithm did NOT start from the supplied partition'
+    print(f'  n={n:6d} d={d:5d} K={K:3d}: sizes {pops.min()}-{pops.max()}, '
+          f'algorithm starts from the supplied partition')
+print('PARTITION-ENTRY GATE PASSED')"
+
+# ---------------- 6B. run ------------------------------------------------------------
+# RESUME TRAP: --resume keys on (impl, d, N, K, dataset_id) with NO init_scheme. Scoped to this
+# part's own files: never bestof_rpart_cpu_26508322.csv (every cell would look done) and never a
+# random_centroid table.
+echo; echo "=== PART B: random_partition CPU arm, $WORKERS workers ==="
+python "$EXP/bestof_init_benchmark.py" --backend-group cpu \
+    --init-scheme random_partition --workers "$WORKERS" \
+    --impls numba_online_ls,numba_mb_cert --grid-only --no-epoch2 \
+    --shard "$SHARD" --num-shards "$NSH" \
+    --resume "$OUT_RP/bestof_rpart_cpu_retime_part_*.csv" \
+    --csv "$PART"
+archive
+echo; echo "=== PART B check: quality columns vs bestof_rpart_cpu_26508322.csv.gz ==="
+python "$EXP/compare_bestof_rows.py" --new "$PART" --ref "$OUT_RP/bestof_rpart_cpu_26508322.csv.gz" \
+    --pair numba_online_ls:numba_online_ls --pair numba_mb_cert:numba_mb_cert \
+    --cols "$QUALITY_COLS" --exact || true
+echo; echo "DONE -- Part B -> $PART"
+echo "EXPECTED: 13,500 numba_online_ls rows + 50,400 numba_mb_cert rows. MERGE into its OWN table:"
+echo "  python $EXP/merge_bestof_csv.py $OUT_RP/bestof_rpart_cpu_retime.csv \\"
+echo "    $OUT_RP/bestof_rpart_cpu_retime_part_*.csv"
+
+# =====================================================================================
+else
+# ---------------- 5C. resume set -----------------------------------------------------
+# The resume set is every random_centroid CPU source EXCEPT job 21669663's parts, so within the
+# d=10000, N>=2378 region only 21669663's cells are left.
+OTHER_FIXED=$(ls "$OUT"/bestof_cpu_fixed_part_*.csv | grep -v '_21669663_' | paste -sd, -) \
+    || { echo "ERROR: no bestof_cpu_fixed_part_*.csv other than job 21669663's found in $OUT"; exit 1; }
+
+# ---------------- 6C. run ------------------------------------------------------------
+echo; echo "=== PART C: cells timed at $WORKERS workers, shard $SHARD/$NSH ==="
+python "$EXP/bestof_init_benchmark.py" --backend-group cpu \
+    --init-scheme random_centroid --workers "$WORKERS" \
+    --dims 10000 --n-values 10000,8000,6500,5000,3838,2378 --k-values 16,8,4 \
+    --impls numba_online_ls,numba_mb_cert,fortran_ls,fortran_nols --no-epoch2 \
+    --shard "$SHARD" --num-shards "$NSH" \
+    --resume "$OTHER_FIXED,$OUT/bestof_cpu_retime_part_*.csv" \
+    --resume-online "$OUT/bestof_cpu.csv,$OUT/bestof_cpu_part_*.csv" \
+    --csv "$PART"
+archive
+echo; echo "DONE -- Part C shard $SHARD/$NSH -> $PART"
+fi
+
+if [ "$PARTN" != B ]; then
+echo
+echo "WHEN PARTS A AND C ARE BOTH DONE (tasks 0 and 2-9): build a NEW table from"
+echo "bestof_cpu_retime_part_*.csv and bestof_cpu_recpu_part_*.csv. New rows go FIRST, so merge_bestof_csv.py's"
+echo "keep-first de-dup keeps them; its duplicate warning counts BOTH copies of every replaced row"
+echo "(~2 x (7,743 + 12,288)). Expect exactly 104,400 rows out, like bestof_cpu_full.csv:"
+echo "  python $EXP/merge_bestof_csv.py $OUT/bestof_cpu_full_9655.csv \\"
+echo "    $OUT/bestof_cpu_retime_part_*.csv $OUT/bestof_cpu_recpu_part_*.csv \\"
+echo "    $OUT/bestof_cpu_full.csv"
+fi

@@ -18,7 +18,8 @@ The float32 variant differs ONLY in:
     double precision -> real        0.0D+00 -> 0.0E+00        1.0D+00 -> 1.0E+00
     dble(...)        -> real(...)   1.0D+30 -> 1.0E+30        r8_huge -> r4_huge_sp
 `g_postinit` stays double precision in both: it is a wall-clock reading, not algorithm state,
-and demoting it would change the common-block layout rather than the arithmetic.
+and demoting it would change the common-block layout rather than the arithmetic. The stage
+timers `g_t_optra` / `g_t_qtran` in as136.f stay double precision likewise.
 
 Run:  python gen_fp_variants.py     (writes fp_as136_dp.f and fp_as136_sp.f)
 """
@@ -101,7 +102,9 @@ def to_single(text):
         # g_postinit is a wall-clock reading, not algorithm state. Leave BOTH its declaration
         # and its assignment in float64 so the common block keeps the same layout and the
         # timing is computed identically — only the algorithm's arithmetic is under test.
-        if "g_postinit" in ln:
+        # The stage timers g_t_optra / g_t_qtran are wall-clock readings too, in the shared
+        # common block /hgn_stage/: keep them float64 for the same reason.
+        if re.search(r"g_postinit|g_t_optra|g_t_qtran", ln):
             out.append(ln)
             continue
         ln = ln.replace("double precision", "real          ")

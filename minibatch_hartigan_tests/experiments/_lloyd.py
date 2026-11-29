@@ -13,6 +13,47 @@ from _common_functions_for_minibatch import (
 
 
 @jax.jit
+def _fill_empty_clusters(
+    data: Float[Array, "n d"],
+    labels: Int[Array, " n"],
+    assign_centroids: Float[Array, "K d"],
+    centroids: Float[Array, "K d"],
+) -> Float[Array, "K d"]:
+    """Give every cluster the assignment left empty one point -- the standard rule
+    (scikit-learn's Lloyd; MATLAB kmeans' default EmptyAction 'singleton').
+
+    Lloyd moves every point at once, so all members of a cluster can leave it in the same
+    pass, each for a closer centroid. compute_centroids then returns the zero vector for that
+    cluster, and without this rule a run could end with fewer than K clusters. Instead each
+    empty cluster takes one of the points farthest from the centroid they were just assigned
+    to (`assign_centroids`; the farthest goes to the lowest-numbered empty cluster). That
+    point becomes a one-point cluster, and the clusters those points came from are re-averaged
+    without them. The loss still falls: a moved point's cost drops to zero and its old cluster
+    loses a far point. A cluster never gives away its only point.
+
+    A pass with no empty cluster returns `centroids` itself (lax.cond), so a run in which no
+    cluster ever empties is bit-identical to Lloyd without this rule.
+    """
+    n, n_clusters = labels.shape[0], centroids.shape[0]
+    counts = jnp.zeros((n_clusters,), jnp.int32).at[labels].add(1)
+    empty = counts == 0
+
+    def fill(_):
+        cn = jnp.sum(assign_centroids * assign_centroids, axis=1)               # (K,)
+        xc = jnp.matmul(data, assign_centroids.T, precision="highest")          # (n, K)
+        own = (jnp.take_along_axis(cn[None, :] - 2.0 * xc, labels[:, None], axis=1)[:, 0]
+               + jnp.sum(data * data, axis=1))       # squared distance to its own centroid
+        own = jnp.where(counts[labels] > 1, own, -jnp.inf)   # one-point clusters keep theirs
+        far = jnp.argsort(-own)                              # farthest first; ties: lower index
+        rank = jnp.cumsum(empty) - 1                         # 0, 1, ... over the empty clusters
+        take = jnp.where(empty, far[jnp.clip(rank, 0, n - 1)], n)    # n = no point (dropped)
+        moved = labels.at[take].set(jnp.arange(n_clusters), mode="drop")
+        return compute_centroids(data, moved, n_clusters)
+
+    return jax.lax.cond(jnp.any(empty), fill, lambda _: centroids, None)
+
+
+@jax.jit
 def _kmeans_step(
     carry: Tuple[
         Float[Array, "K d"],
@@ -32,7 +73,8 @@ def _kmeans_step(
     centroids, old_labels, _, loss, counter = carry
 
     labels = assign_clusters(centroids, data)
-    centroids = compute_centroids(data, labels, centroids.shape[0])
+    centroids = _fill_empty_clusters(
+        data, labels, centroids, compute_centroids(data, labels, centroids.shape[0]))
     # loss carried unchanged; the stop condition never reads it, so it is computed once after
     # the loop (run_lloyd_kmeans) instead of every pass. Callers that want a per-step loss
     # should compute it from the returned (centroids, labels).
@@ -60,7 +102,9 @@ def _kmeans_stop_condition(
 @partial(jax.jit, static_argnums=(2,))
 def _run_lloyd_inner(data, init_centroids, max_iters):
     init_labels = assign_clusters(init_centroids, data)
-    init_centroids = compute_centroids(data, init_labels, init_centroids.shape[0])
+    init_centroids = _fill_empty_clusters(
+        data, init_labels, init_centroids,
+        compute_centroids(data, init_labels, init_centroids.shape[0]))
 
     # old_labels seeded to init_labels - 1 so the first pass can't trip the stop condition;
     # loss/counter as concrete jax scalars so the while_loop carry types stay fixed
@@ -98,7 +142,9 @@ def run_lloyd_kmeans(
 ) -> Tuple[Float[Array, "K d"], Int[Array, " n"], Float, Int]:
     """
     Run Lloyd's k-means clustering algorithm from a given initial set of cluster centers,
-    or from a given initial partition.
+    or from a given initial partition. A cluster that a pass leaves with no points takes the
+    point farthest from its centroid (the standard rule; see _fill_empty_clusters), so every
+    run ends with K non-empty clusters.
 
     **Arguments:**
         data: The data to cluster, shape (n, d).

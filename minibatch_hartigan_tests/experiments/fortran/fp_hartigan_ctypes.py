@@ -9,11 +9,11 @@ Build:  make lib-fp        # -> libfp136.so  (needs gfortran)
 Both take the SAME float64 arrays; `run_kmns_sp` casts to float32 at the boundary, which is
 exactly the question under test (identical inputs, different arithmetic width).
 
-`uselive=0` is the default here, unlike the production wrapper. The live-set guard is an
-optimisation that lets OPTRA skip clusters it believes cannot win; with it ON, AS-136 can
-stop short of a true fixed point (measured: fp_movers > 0 with the guard ON, exactly 0 with
-it OFF). This experiment is about whether float32 reaches the fixed point, so the guard must
-not be a competing explanation.
+`uselive=0` is the default here, unlike the production wrapper: the sweep runs with the live
+set off, so every OPTRA pass examines every candidate cluster for every point. The live set is
+an optimisation that skips candidates which cannot improve; this experiment is about whether
+float32 reaches the fixed point, so it runs the plain exhaustive search, with no skipping rule
+in the picture.
 
 Each result carries the full decision trace: an (n, 4) int32 array of
 (stage, point, from_cluster, to_cluster), stage 1 = OPTRA, 2 = QTRAN.

@@ -13,6 +13,18 @@ import pathlib
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import seaborn as sns
+from matplotlib import rcParams
+
+# Same style block as the low-d notebook (main_failure_plots.ipynb, cell 1), so the SNR row labels,
+# the d column titles, "Cluster size" and the colourbar print at the same 28 pt in both studies.
+sns.set_context("paper")
+sns.set_style("white")
+rcParams["font.family"] = "sans-serif"
+fs1, fs2 = 28, 23
+rcParams["font.size"] = rcParams["axes.labelsize"] = rcParams["axes.titlesize"] = fs1
+rcParams["xtick.labelsize"] = rcParams["ytick.labelsize"] = fs1
+rcParams["legend.fontsize"] = fs2
 
 HERE = pathlib.Path(__file__).resolve().parent
 df = pd.read_csv(HERE / "data" / "results_jax.csv.gz")

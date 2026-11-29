@@ -33,8 +33,8 @@ What the file shows (all recomputable with pandas):
 ## The untouched-source control (`fp-untouched-21912818.out`)
 
 Removes the generator and the instrumentation from the evidence chain. It compiles the
-**unmodified** `as136.f` (md5 `65128ab861af399bfe20e91b78ae2839`, recorded in the log and equal to
-the file shipped here) twice — normally, and with `-freal-8-real-4`, which demotes every
+**unmodified** `as136.f` of that run (md5 `65128ab861af399bfe20e91b78ae2839`, recorded in the log)
+twice — normally, and with `-freal-8-real-4`, which demotes every
 `double precision` to 4-byte `real` at compile time — and replays the 10 non-terminating seeds plus
 3 controls. With the live-set guard both off and on (`uselive=0` and `uselive=1`), all 10 again run
 the full 10,000 passes (`ifault=2`) in float32 and terminate in 2–4 passes in float64, and the 3

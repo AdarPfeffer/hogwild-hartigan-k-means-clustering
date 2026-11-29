@@ -4,7 +4,7 @@ For each (d, N, K) cell and each of N_DATASETS datasets, cluster the dataset fro
 different initializations and report, per dataset, statistics over those inits:
   quality : nmi_mean, nmi_std, nmi_max, sse_mean, sse_std, sse_min, nmi_at_min_sse
   runtime : conv_mean/std, singleit_mean/std, epoch2_mean/std, n_iters_mean/std
-plus certified_frac (numba/JAX certified mb) and fp_movers_mean (Fortran).
+plus certified_frac (numba/JAX certified mb), fp_movers_mean and qtran_frac_mean (Fortran).
 
 TIMING DECOMPOSITION (exact — see the plan):
   - dataset generation           : timed for NOTHING (the algorithm is given a dataset).
@@ -13,6 +13,7 @@ TIMING DECOMPOSITION (exact — see the plan):
   - Hartigan iterations           : timed -> CONVERGENCE and SINGLE-ITER.
   => convergence = wall(select init + Lloyd + passes)      [Python clock, block for JAX]
      single-iter = wall(passes only) / n_iters             [post-init clock / n_iters]
+                   (Fortran AS-136: time in OPTRA / OPTRA passes -- see _run_fortran)
      epoch-2     = mean wall of the FIRST post-init pass, replayed R_EPOCH2 (=100) times
                    ("the second epoch": init counts as epoch 1). Distinct from single-iter:
                    epoch-2 isolates the special from-fresh-init first pass.
@@ -23,7 +24,8 @@ Every trial runs STRICTLY SINGLE-THREADED. CPU work is parallelized across DATAS
 comparable, mini-batch distributionally (per-backend samplers).
 
 Implementations (IMPLS): numba_online_ls, numba_mb_cert, fortran_ls, fortran_nols (cpu group)
-and jax_mb_cert, jax_lloyd (gpu group). --init-scheme picks random_centroid or random_partition.
+and jax_mb_cert, jax_online_exact, jax_lloyd (gpu group). --init-scheme picks random_centroid
+or random_partition.
 Run:
   # local CPU smoke (numba only):
   KMEANS_SMOKE=1 python minibatch_hartigan_tests/experiments/bestof_init_benchmark.py \
@@ -435,11 +437,121 @@ def run_jax_mb_cert(scheme, prep, K, i_seed, proportion, m_seed, R):
                 empty=empty_flag(np.asarray(l), K),   # jax mb has NO internal detection
                 capped=float(int(counter) >= CERT_MAX_ITERS))
 
+# ---- JAX online (streamed; needs equinox + cryojax, imported lazily) -------------------
+_JAX_ONLINE_CTX = None
+
+
+def _jax_online_ctx():
+    global _JAX_ONLINE_CTX
+    if _JAX_ONLINE_CTX is None:
+        import jax
+        import jax.numpy as jnp
+        from jax_streamed_hartigan import (
+            streamed_init_carry, streamed_init_carry_from_labels, resume_streamed_hartigan,
+            streamed_epoch_step)
+        from common_functions_for_streamed import compute_loss
+        _JAX_ONLINE_CTX = dict(
+            jax=jax, jnp=jnp,
+            init_carry=streamed_init_carry, init_carry_labels=streamed_init_carry_from_labels,
+            resume=resume_streamed_hartigan, step=streamed_epoch_step,
+            loss=jax.jit(compute_loss))   # the fused drivers' final-state loss, one dispatch
+    return _JAX_ONLINE_CTX
+
+
+def _epoch2_online_jax(J, dj, ij, R):
+    jax = J["jax"]
+    carry0 = J["init_carry"](dj, ij)
+    jax.block_until_ready(carry0)
+    ref = J["step"](carry0, dj)                      # priming rep (compiles), untimed
+    jax.block_until_ready(ref)
+    ref_c, ref_l = np.asarray(ref.centers).tobytes(), np.asarray(ref.labels).tobytes()
+    total = 0.0
+    for _ in range(R):
+        t0 = time.perf_counter()
+        out = J["step"](carry0, dj)
+        jax.block_until_ready(out)
+        total += time.perf_counter() - t0
+        if (np.asarray(out.centers).tobytes() != ref_c
+                or np.asarray(out.labels).tobytes() != ref_l):
+            raise RuntimeError("jax online epoch-2 rep diverged from priming rep")
+    return total / R
+
+
+def run_jax_online_exact(scheme, prep, K, i_seed, proportion, m_seed, R):
+    """JAX online (streamed) Hartigan run to an EXACT fixed point: the GPU online row at true
+    convergence, the counterpart of numba_online_ls, and the same-card, same-precision
+    algorithm control for jax_mb_cert.
+
+    STOPPING RULE. Only a full epoch that moves zero points ends the run (tolerance = 0 in
+    resume_streamed_hartigan, the run_hartigan_kmeans_exact rule). Online Hartigan visits every
+    point once per epoch, so a zero-move epoch has evaluated every point against the current
+    centres and moved none: it IS the fixed-point certificate, and no separate check is needed.
+    The only other exit is the epoch budget (the loop runs while counter <= MAX_ITERS, so at most
+    MAX_ITERS + 1 epochs); `capped` records it, read from the final carry (labels != old_labels
+    means the last epoch still moved points). numba_online_ls additionally stops on a period-2
+    epoch cycle; this rule is the stricter one, so a float64 cycle -- never observed -- would run
+    to the budget and show up in capped_frac rather than end early.
+
+    ONE RUN PER START supplies every column. conv_s covers init selection, the initial state
+    (nearest-centroid assignment + centroids, or the supplied partition's block means), the epoch
+    loop and the final-state loss, like every other runner. The post-init clock starts once the
+    initial state is on the device and stops when the epoch loop ends (before the loss, as in
+    numba_online_ls and jax_mb_cert); singleit_s = post-init / n_iters, with n_iters counting
+    epochs, the final zero-move epoch included -- numba_online_ls's definition.
+
+    RANDOM PARTITION. The partition comes from select_init_partition with this start's i_seed --
+    the same call, and so the same labels, every other impl receives -- and enters through
+    streamed_init_carry_from_labels, so the first thing that touches it is an online epoch.
+    epoch-2 replays from centroids by construction and is NaN for a partition scheme (as in
+    run_numba_online_ls).
+
+    Compiles: streamed_init_carry / streamed_init_carry_from_labels, resume_streamed_hartigan and
+    the jitted loss, once per (n, d, K); _warm_jax_runner runs this function once untimed before
+    the timed starts.
+    """
+    from init_schemes import (ASSIGNMENT_SCHEMES, select_init_centroids,
+                              select_init_partition)
+    J = _jax_online_ctx()
+    jax, jnp = J["jax"], J["jnp"]
+    data, true_labels, dj = prep["data"], prep["true_labels"], prep["dj"]
+    part = scheme in ASSIGNMENT_SCHEMES
+    maxit = jnp.asarray(MAX_ITERS)          # built off the clock; a traced arg, never recompiles
+
+    t0 = time.perf_counter()
+    if part:                                                       # timed: part of conv
+        lj = jnp.asarray(select_init_partition(scheme, data, K, i_seed))
+        carry = J["init_carry_labels"](dj, lj, K)
+    else:
+        ij = jnp.asarray(select_init_centroids(scheme, data, K, i_seed))   # timed: part of conv
+        carry = J["init_carry"](dj, ij)
+    jax.block_until_ready(carry)           # initial state ready before the post-init clock
+    t_post = time.perf_counter()
+    carry = J["resume"](carry, dj, maxit, 0)                       # tolerance 0: exact
+    jax.block_until_ready(carry)
+    t_loop = time.perf_counter()
+    loss = J["loss"](dj, carry.centers, carry.labels)              # final-state loss, as the
+    jax.block_until_ready(loss)                                    # fused drivers compute it
+    t_end = time.perf_counter()
+    conv, postinit = t_end - t0, t_loop - t_post
+
+    n_iters = int(carry.counter)
+    labels = np.asarray(carry.labels)
+    converged = bool(np.array_equal(labels, np.asarray(carry.old_labels)))
+    epoch2 = (float("nan") if (_epoch2_off(R) or part)
+              else _epoch2_online_jax(J, dj, ij, R))
+    return dict(nmi=nmi_score(true_labels, labels),
+                sse=sse_f64(data, np.asarray(carry.centers), labels),
+                conv_s=conv, singleit_s=postinit / max(n_iters, 1), epoch2_s=epoch2,
+                n_iters=n_iters, certified=float("nan"), fp_movers=float("nan"),
+                empty=empty_flag(labels, K),    # the singleton pin should keep this 0
+                capped=float(not converged))    # 1 = budget ran out before a zero-move epoch
+
+
 # ---- Fortran AS-136 (native ctypes; libas136.so must be built -> gfortran) ------------
 def _fp_movers(data, cents, labels, K):
-    """Number of points that would still move under the Hartigan criterion given (cents,
-    populations) — the fixed-point audit that quantifies AS-136's live(l2) guard deviation
-    (0 = a genuine fixed point). Distances via the GEMM form (no (n,K,d) tensor)."""
+    """Number of points that would lower the loss by moving, under the Hartigan criterion
+    given (cents, populations): the fixed-point audit (0 at a Hartigan fixed point). Distances
+    via the GEMM form (no (n,K,d) tensor)."""
     data = np.asarray(data, dtype=np.float64)
     cents = np.asarray(cents, dtype=np.float64)
     labels = np.asarray(labels)
@@ -468,20 +580,34 @@ def _run_fortran(scheme, prep, K, i_seed, R, uselive):
     init = select_init_centroids(scheme, data, K, i_seed)            # timed: part of conv
     labels, niter, postinit, _ifault, cents = hf.run_kmns(data_f, init, MAX_ITERS, uselive)
     conv = time.perf_counter() - t0
-    # epoch-2: mean post-init time of an iter=1 run = the FIRST outer pass alone (kmns's
-    # post-init clock excludes the redone init). R replays -> a stable first-pass time.
+    # PER-ITERATION TIME = TIME PER OPTRA PASS. An AS-136 outer pass is OPTRA (every point
+    # against every cluster -- the step that corresponds to one online epoch) followed, unless
+    # OPTRA converged, by QTRAN (repeated sweeps against each point's second-best cluster only).
+    # singleit charges an iteration with OPTRA's time only. niter counts OPTRA CALLS: every call
+    # but the last is a full pass, while the last stops as soon as M points in a row moved
+    # nothing -- often part-way through -- so the OPTRA work is (niter - 1) + last / M full
+    # passes. A converged run has niter - 1 QTRAN stages (a budget-capped one has niter); QTRAN's
+    # share of the pass loop is kept in qtran_frac. Read right after run_kmns: the next call
+    # overwrites the stage timers.
+    t_optra, t_qtran, _n_qtran, n_last = hf.last_stage_times()
+    optra_passes = (niter - 1) + n_last / data.shape[0]
+    # epoch-2: mean OPTRA time of the FIRST outer pass (an iter=1 run; the first call starts
+    # with nothing counted, so it is always a full pass), R replays.
     if _epoch2_off(R):
         epoch2 = float("nan")
     else:
         ep2 = 0.0
         for _ in range(R):
-            _l, _ni, p1, _if, _c = hf.run_kmns(data_f, init, 1, uselive)
-            ep2 += p1
+            hf.run_kmns(data_f, init, 1, uselive)
+            ep2 += hf.last_stage_times()[0]
         epoch2 = ep2 / R
     return dict(nmi=nmi_score(true_labels, labels), sse=sse_f64(data, cents, labels),
-                conv_s=conv, singleit_s=postinit / max(niter, 1), epoch2_s=epoch2,
+                conv_s=conv,
+                singleit_s=(t_optra / optra_passes if optra_passes > 0 else float("nan")),
+                epoch2_s=epoch2,
                 n_iters=niter, certified=float("nan"),
-                fp_movers=float(_fp_movers(data, cents, labels, K)))
+                fp_movers=float(_fp_movers(data, cents, labels, K)),
+                qtran_frac=(t_qtran / postinit if postinit > 0 else float("nan")))
 
 
 def run_fortran_ls(scheme, prep, K, i_seed, proportion, m_seed, R):
@@ -544,6 +670,7 @@ IMPLS = {
     "jax_lloyd":       ("gpu", "lloyd", False, run_jax_lloyd),
     "numba_online_ls": ("cpu", "online", False, run_numba_online_ls),
     "numba_mb_cert":   ("cpu", "minibatch", True, run_numba_mb_cert),
+    "jax_online_exact": ("gpu", "online", False, run_jax_online_exact),
     "jax_mb_cert":     ("gpu", "minibatch", True, run_jax_mb_cert),
     "fortran_ls":      ("cpu", "online", False, run_fortran_ls),
     "fortran_nols":    ("cpu", "online", False, run_fortran_nols),
@@ -582,6 +709,7 @@ def aggregate(per_init):
     cap = np.array([r.get("capped", float("nan")) for r in per_init], dtype=np.float64)
     cyc = np.array([r.get("confinement", float("nan")) for r in per_init], dtype=np.float64)
     cycp = np.array([r.get("cycle_pass", float("nan")) for r in per_init], dtype=np.float64)
+    qtr = np.array([r.get("qtran_frac", float("nan")) for r in per_init], dtype=np.float64)
     imin = int(np.argmin(sse))                       # the selected (best-SSE) run
     cert_frac = float("nan") if np.all(np.isnan(cert)) else float(np.nanmean(cert))
     fp_mean = float("nan") if np.all(np.isnan(fp)) else float(np.nanmean(fp))
@@ -597,6 +725,8 @@ def aggregate(per_init):
     confinement_mean = float("nan") if np.all(np.isnan(cyc)) else float(np.nanmean(cyc))
     cycle_pass_mean = (float("nan") if np.all(np.isnan(cycp))
                        else float(np.nanmean(cycp)))
+    # Fortran only (NaN elsewhere): mean share of the post-init pass loop spent in QTRAN
+    qtran_frac_mean = float("nan") if np.all(np.isnan(qtr)) else float(np.nanmean(qtr))
     return dict(
         n_inits=len(per_init),
         nmi_mean=float(nmi.mean()), nmi_std=_std(nmi), nmi_max=float(nmi.max()),
@@ -608,7 +738,7 @@ def aggregate(per_init):
         n_iters_mean=float(np.mean(nit)), n_iters_std=_std(nit),
         certified_frac=cert_frac, fp_movers_mean=fp_mean, empty_frac=empty_frac,
         capped_frac=capped_frac, confinement_mean=confinement_mean,
-        cycle_pass_mean=cycle_pass_mean)
+        cycle_pass_mean=cycle_pass_mean, qtran_frac_mean=qtran_frac_mean)
 
 
 CSV_COLUMNS = [
@@ -623,6 +753,7 @@ CSV_COLUMNS = [
     "capped_frac",         # fraction of inits truncated by that budget
     "confinement_mean",    # mean fraction of passes revisiting a state (numba mb; severity)
     "cycle_pass_mean",     # mean pass of the first revisit, over the inits that cycled
+    "qtran_frac_mean",     # Fortran only: share of the pass loop spent in QTRAN
 ]
 
 

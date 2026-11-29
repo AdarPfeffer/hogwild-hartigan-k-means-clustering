@@ -28,10 +28,10 @@ Both are computed twice: once with the centroids the run returned, and once with
 means recomputed from the labels (a fixed point is a property of the partition, so the
 second is the stricter reading).
 
-The live-set guard is OFF (`--uselive 0`). It is an optimisation that lets OPTRA skip
-clusters it believes cannot win, and it is already known to stop short of a true fixed point
-sometimes (fp_movers > 0 with it ON, exactly 0 with it OFF). Leaving it on would give the
-experiment a second possible explanation for any non-fixed-point result.
+The live-set guard is OFF (`--uselive 0`), so every OPTRA pass examines every candidate
+cluster for every point. The live set is an optimisation that skips candidates which cannot
+improve; with it off the experiment runs the plain exhaustive search, and the floating-point
+width is the only thing under test.
 
 Run:
   KMEANS_SMOKE=1 python fp_precision_compare.py --workers 4
@@ -145,7 +145,8 @@ def main():
     ap.add_argument("--k-values", default="")
     ap.add_argument("--max-iters", type=int, default=10000)
     ap.add_argument("--uselive", type=int, default=0,
-                    help="0 = no live-set guard (reaches true fixed points). See docstring.")
+                    help="0 = no live-set guard (every pass examines every candidate). "
+                         "See docstring.")
     ap.add_argument("--shard", type=int, default=0)
     ap.add_argument("--num-shards", type=int, default=1)
     ap.add_argument("--csv", default=os.path.join(_HERE, "fp_precision.csv"))

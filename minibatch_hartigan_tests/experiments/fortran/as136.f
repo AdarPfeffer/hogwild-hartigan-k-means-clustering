@@ -117,6 +117,21 @@ c
       double precision g_postinit
       common /hgn_out/ g_niter, g_postinit
 c
+c  Stage timers (best-of-N benchmark; read via hartigan_get_stages in
+c  hartigan_fortran_ext.f): wall seconds spent inside OPTRA and inside
+c  QTRAN during the pass loop, and the number of QTRAN stages run.
+c  g_niter (above) is the number of OPTRA calls. Every call but the
+c  last is a full pass; the last stops as soon as M steps in a row
+c  moved nothing, so g_optra_last = the points it visited (1 to M).
+c
+      double precision g_t_optra
+      double precision g_t_qtran
+      integer g_n_qtran
+      integer g_optra_last
+      common /hgn_stage/ g_t_optra, g_t_qtran, g_n_qtran, g_optra_last
+      integer*8 ts0, ts1
+      integer indx0
+c
 c  best-of-N init benchmark config (set via hartigan_set_uselive / _verbose):
 c  g_uselive toggles OPTRA's live-set guard; g_verbose gates the non-convergence
 c  warning below (0 = silent, the default). The max_iters=1 epoch-2 timing replays
@@ -129,6 +144,10 @@ c
       integer*8 tc0, tc1, crate
 
       ifault = 0
+      g_t_optra = 0.0D+00
+      g_t_qtran = 0.0D+00
+      g_n_qtran = 0
+      g_optra_last = m
 
       if ( k .le. 1 .or. m .le. k ) then
         ifault = 3
@@ -265,12 +284,18 @@ c  In this stage, there is only one pass through the data.   Each
 c  point is re-allocated, if necessary, to the cluster that will
 c  induce the maximum reduction in within-cluster sum of squares.
 c
+        indx0 = indx
+        call system_clock ( ts0 )
         call optra ( a, m, n, c, k, ic1, ic2, nc, an1, an2, ncp, d,
      &    itran, live, indx )
+        call system_clock ( ts1 )
+        g_t_optra = g_t_optra + dble ( ts1 - ts0 ) / dble ( crate )
 c
 c  Stop if no transfer took place in the last M optimal transfer steps.
 c
         if ( indx .eq. m ) then
+c  The converging call moved no point, so it visited M - INDX0 points.
+          g_optra_last = m - indx0
           ifault = 0
           go to 150
         end if
@@ -280,8 +305,12 @@ c  to the cluster to which it is most likely to be transferred,
 c  IC2(I), from its present cluster, IC1(I).   Loop through the
 c  data until no further change is to take place.
 c
+        call system_clock ( ts0 )
         call qtran ( a, m, n, c, k, ic1, ic2, nc, an1, an2, ncp, d,
      &    itran, indx )
+        call system_clock ( ts1 )
+        g_t_qtran = g_t_qtran + dble ( ts1 - ts0 ) / dble ( crate )
+        g_n_qtran = g_n_qtran + 1
 c
 c  If there are only two clusters, there is no need to re-enter the
 c  optimal transfer stage.
@@ -451,8 +480,10 @@ c
       double precision rr
 c
 c  Live-set toggle (best-of-N init benchmark): g_uselive=0 disables the live()
-c  guard below so OPTRA re-evaluates ALL clusters every pass (identical decisions,
-c  more work). Default 1 (original AS-136) via BLOCK DATA in hartigan_fortran_ext.f.
+c  guard below so OPTRA re-evaluates ALL clusters every pass (more work; the
+c  runner-up IC2 it records can differ, which can change later quick-transfer
+c  moves). Default 1 (AS-136's live-set test) via BLOCK DATA in
+c  hartigan_fortran_ext.f.
 c
       integer g_uselive
       integer g_verbose
@@ -508,8 +539,11 @@ c  true, we only need to consider clusters that are in the live set
 c  for possible transfer of point I.   Otherwise, we need to consider
 c  all possible clusters.
 c
+c  The test is per candidate, LIVE(L), as in AS 136 (1979): cluster
+c  L is examined when L1 or L itself is in the live set.
+c
             if ( ( g_uselive .eq. 0 .or.
-     &             i .lt. live(l1) .or. i .lt. live(l2) ) .and.
+     &             i .lt. live(l1) .or. i .lt. live(l) ) .and.
      &             l .ne. l1 .and. l .ne. ll ) then
 
               rr = r2 / an2(l)

@@ -8,9 +8,20 @@ Then:
 
 `data` is (n_points, n_dims), `init` is (K, n_dims). Internally AS-136 uses column-major
 Fortran arrays and 1-based cluster labels; this wrapper converts. `uselive` toggles the
-OPTRA live-set guard (1 = original AS-136; 0 = re-evaluate all clusters — same decisions,
-more work). `postinit_s` = wall time of the pass loop alone (init excluded), and `niter` =
-number of outer passes, both read from as136.f's saved outputs. Deterministic (RNG-free).
+OPTRA live-set guard (1 = AS-136's live-set test; 0 = re-evaluate all clusters every pass —
+more work, and it can end at a different fixed point). `postinit_s` = wall time of the pass
+loop alone (init excluded), and `niter` = number of outer passes, both read from as136.f's
+saved outputs. Deterministic (RNG-free).
+
+Stage timers. Each outer pass is OPTRA (every point against every cluster) and, unless OPTRA
+converged, QTRAN (repeated sweeps against each point's second-best cluster).
+`last_stage_times()` returns the wall seconds spent inside each stage during the most recent
+run_kmns call, the number of QTRAN stages, and how many points the LAST OPTRA call visited.
+`niter` is the number of OPTRA calls: every call but the last is a full pass over the points,
+while the last stops as soon as M steps in a row moved nothing, often part-way through.
+Full-pass equivalents = (niter - 1) + last / M. The timers are part of libas136.so as `make lib`
+builds it from this directory's as136.f; a library without them still serves run_kmns, and only
+last_stage_times() fails.
 """
 import ctypes
 import os
@@ -108,3 +119,26 @@ def run_kmns(data, init, max_iters=10000, uselive=1):
     # ic1 is 1-based cluster ids; c is (K, N) with row l = cluster (l+1)'s centroid
     return (ic1.astype(np.int64) - 1, int(niter.value), float(post.value),
             int(ifault.value), np.ascontiguousarray(c))
+
+
+def last_stage_times():
+    """(optra_seconds, qtran_seconds, n_qtran, optra_last_points) of the most recent run_kmns
+    call: wall time spent inside OPTRA and inside QTRAN during the pass loop, the number of QTRAN
+    stages run, and the number of points the last OPTRA call visited (1..M; M unless that call
+    converged part-way through). run_kmns's `niter` is the number of OPTRA calls, so the OPTRA
+    work done is (niter - 1) + optra_last_points / M full passes. Bound lazily, so a library
+    without the stage timers still serves run_kmns and fails only here."""
+    lib = _load()
+    try:
+        fn = lib.hartigan_get_stages_
+    except AttributeError as e:
+        raise OSError(f"{_LIB_PATH} has no stage timers — rebuild it with 'make lib' in "
+                      "minibatch_hartigan_tests/experiments/fortran") from e
+    fn.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+                   ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+    fn.restype = None
+    t_optra, t_qtran = ctypes.c_double(0.0), ctypes.c_double(0.0)
+    n_qtran, n_last = ctypes.c_int(0), ctypes.c_int(0)
+    fn(ctypes.byref(t_optra), ctypes.byref(t_qtran), ctypes.byref(n_qtran),
+       ctypes.byref(n_last))
+    return float(t_optra.value), float(t_qtran.value), int(n_qtran.value), int(n_last.value)

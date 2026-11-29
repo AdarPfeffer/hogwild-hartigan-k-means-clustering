@@ -234,11 +234,11 @@ def main():
 
     Q, report = load_quality(DATA_RC, "bestof_cpu_full.csv.gz",
                              "bestof_jaxtime_rc_29208159.csv.gz",
-                             "bestof_lloyd_23611965.csv.gz", "random_centroid")
+                             "bestof_lloyd_34835661.csv.gz", "random_centroid")
     print(report)
     QRP, report_rp = load_quality(DATA_RP, "bestof_rpart_cpu_26508322.csv.gz",
                                   "bestof_jaxtime_rp_29208159.csv.gz",
-                                  "bestof_rpart_lloyd_29098778.csv.gz", "random_partition")
+                                  "bestof_rpart_lloyd_34835661.csv.gz", "random_partition")
     print(report_rp)
 
     t1, m1 = comparison_table(Q, "nmi_mean", "quality_mean_of_50")
