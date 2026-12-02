@@ -4,11 +4,11 @@
 \centering
 \small
 \setlength{\tabcolsep}{4pt}
-\caption{Clustering quality under random-partition initialization for select regimes. Each cell is the mean NMI of all 5000 trials per regime plus-or-minus one standard deviation in the datasets' mean NMIs. The final column is the mean difference of mean NMIs per dataset between Mini-Batch and Online, within one standard deviation. All implementations ran on the same grid of starting partitions. Mini-Batch continues to perform at the same level as Online, with differences rarely exceeding 0.01 NMI.}
+\caption{Clustering quality under random-partition initialization for select regimes. Each cell is the mean NMI of all 5000 trials per regime plus-or-minus one standard deviation in the datasets' mean NMIs. The final column is the mean difference of mean NMIs per dataset between Hogwild and Online, within one standard deviation. All implementations ran on the same grid of starting partitions. Hogwild continues to perform at the same level as Online, with differences rarely exceeding 0.01 NMI.}
 \label{tab:quality_mean_of_50_rp}
 \begin{tabular}{rrrcccc}
 \toprule
-$d$ & $n$ & $K$ & Online & Mini-Batch ($p = 0.75$) & Lloyd & MB $-$ O (Mean Difference) \\
+$d$ & $n$ & $K$ & Online & Hogwild ($p = 0.75$) & Lloyd & Hogwild $-$ Online (Mean Difference) \\
 \midrule
   $100$ & $565$ & $4$ & $0.8450 \pm 0.0373$ & $0.8443 \pm 0.0371$ & $0.8248 \pm 0.0381$ & $-0.0008 \pm 0.0064$ \\
    &  & $8$ & $0.7536 \pm 0.0397$ & $0.7518 \pm 0.0393$ & $0.6056 \pm 0.0688$ & $-0.0018 \pm 0.0074$ \\

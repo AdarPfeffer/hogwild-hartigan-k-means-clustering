@@ -14,20 +14,20 @@ Preamble the output needs: \\usepackage{booktabs,float}.
 DATA. All float64, all paired on (d, n, K, dataset_id): the same datasets and the same 50
 starting partitions per dataset for every algorithm, so every comparison is per dataset.
 Three algorithms: `numba_online_ls` (Online Hartigan, CPU), `jax_mb_cert` (certified
-Mini-Batch Hartigan, JAX on GPU) at batch fraction p = 0.75, and `jax_lloyd` (Lloyd's
+Hogwild Hartigan, JAX on GPU) at batch fraction p = 0.75, and `jax_lloyd` (Lloyd's
 algorithm, JAX). Random-centroid tables read data/random_centroid/, the random-partition
 table reads data/random_partition/.
 
   mean_of_50          per dataset, the NMI averaged over all 50 starting partitions
   bestof50            per dataset, the NMI of the starting partition with the smallest SSE
-  by_batch_fraction   Mini-Batch mean-of-50 NMI at each p in {0.25, 0.5, 0.75, 0.9}
+  by_batch_fraction   Hogwild mean-of-50 NMI at each p in {0.25, 0.5, 0.75, 0.9}
   mean_of_50_rp       mean_of_50 under random-partition initialization
 
 WHAT THE +- IS. Every cell is the mean over the 100 datasets in that regime +- 1 standard
 deviation ACROSS THOSE DATASETS (ddof=1). It is not the standard error of the mean (10x smaller)
 and not `nmi_std` (the spread between starting partitions within one dataset).
 
-The "MB - O" column is formed PER DATASET (Mini-Batch minus Online) and only then aggregated,
+The "Hogwild - Online" column is formed PER DATASET (Hogwild minus Online) and only then aggregated,
 so its +- is the spread of the paired difference.
 """
 import argparse
@@ -44,7 +44,7 @@ KEY = ["init_scheme", "impl", "d", "N", "K", "proportion", "dataset_id"]
 
 # ---- the regimes the tables show --------------------------------------------------------------
 NS_TABLE = [565, 2378, 10000]      # three sizes spanning the grid, for legibility
-P_TABLE = 0.75                     # Mini-Batch fraction for the algorithm-comparison tables
+P_TABLE = 0.75                     # Hogwild fraction for the algorithm-comparison tables
 GRID_PROPS = [0.25, 0.5, 0.75, 0.9]
 KEYD = ["d", "N", "K", "dataset_id"]
 IDX3 = ["d", "N", "K"]
@@ -53,9 +53,9 @@ ALG_ON, ALG_MB, ALG_LL = "online", "minibatch", "lloyd"
 DIFF = "difference"
 HEAD = {
     ALG_ON: "Online",
-    ALG_MB: r"Mini-Batch ($p = %g$)" % P_TABLE,
+    ALG_MB: r"Hogwild ($p = %g$)" % P_TABLE,
     ALG_LL: "Lloyd",
-    DIFF:   r"MB $-$ O (Mean Difference)",
+    DIFF:   r"Hogwild $-$ Online (Mean Difference)",
 }
 
 # Captions exactly as in the paper.
@@ -64,22 +64,22 @@ CAPTIONS = {
         "Mean NMI of 5000 trials per regime for selected regimes. Each mean value is given within "
         "one standard deviation of the mean NMI for each dataset in the regime. Last column shows "
         "the mean difference of the mean NMI of the 100 datasets run per regime, within on "
-        "standard deviation of the differences. We report Mini-Batch's statistics only at "
+        "standard deviation of the differences. We report Hogwild's statistics only at "
         "$p = 0.75$, but there is no measurable or consistent difference between proportions. "
-        "Online and Mini-Batch experience little disagreement, with the mean difference never "
+        "Online and Hogwild experience little disagreement, with the mean difference never "
         "exceeding 0.01"),
     "quality_bestof50": (
         "Average of the NMIs yielded by the best starting partition for each dataset in a regime. "
         "The best starting partition is the starting partition which yields the smallest SSE upon "
         "convergence. Errors are reported as plus-or-minus one standard deviation in the NMI of "
         "the best starting partitions for each regime. We also show the mean of differences "
-        "between Mini-Batch and Online's best starting partition for each dataset in a regime, "
-        "within one standard deviation of the differences. Mini-Batch, Online, and Lloyd's "
+        "between Hogwild and Online's best starting partition for each dataset in a regime, "
+        "within one standard deviation of the differences. Hogwild, Online, and Lloyd's "
         "algorithm experience few significant disagreements, often landing on identical mean "
         "NMIs. All regimes, datasets, starting partitions, and samples selected each iteration "
-        "for Mini-Batch are  identical to the runtime test."),
+        "for Hogwild are  identical to the runtime test."),
     "quality_by_batch_fraction_mean": (
-        "Mini-Batch clustering quality across batch proportions.  Each cell is the mean NMI over "
+        "Hogwild clustering quality across batch proportions.  Each cell is the mean NMI over "
         "the 5000 trials the particular regime was tested on. These values are reported within "
         "one standard deviation of the datasets' mean NMIs. No row varies by more than 0.009 "
         "across $p$."),
@@ -87,8 +87,8 @@ CAPTIONS = {
         "Clustering quality under random-partition initialization for select regimes. Each cell "
         "is the mean NMI of all 5000 trials per regime plus-or-minus one standard deviation in "
         "the datasets' mean NMIs. The final column is the mean difference of mean NMIs per "
-        "dataset between Mini-Batch and Online, within one standard deviation. All "
-        "implementations ran on the same grid of starting partitions. Mini-Batch continues to "
+        "dataset between Hogwild and Online, within one standard deviation. All "
+        "implementations ran on the same grid of starting partitions. Hogwild continues to "
         "perform at the same level as Online, with differences rarely exceeding 0.01 NMI."),
 }
 
@@ -101,7 +101,7 @@ def _read(path):
 
 
 def load_quality(data_dir, cpu_name, jax_name, lloyd_name, scheme):
-    """CPU table (numba_online_ls) + H200 float64 JAX Mini-Batch + JAX Lloyd, one init scheme."""
+    """CPU table (numba_online_ls) + H200 float64 JAX Hogwild + JAX Lloyd, one init scheme."""
     cpu = _read(os.path.join(data_dir, cpu_name))
     h64 = _read(os.path.join(data_dir, jax_name)).drop_duplicates(subset=KEY)
     h64["impl"] = "jax_mb_cert_f64"
@@ -176,7 +176,7 @@ def latex_table(m, sd, cols, fmts, caption, label):
 
 # ---- the four tables --------------------------------------------------------------------------
 def comparison_table(Q, col, name):
-    """Online vs Mini-Batch (p = 0.75) vs Lloyd, plus the paired MB - O difference."""
+    """Online vs Hogwild (p = 0.75) vs Lloyd, plus the paired Hogwild - Online difference."""
     DS, KS = sorted(Q.d.unique()), sorted(Q.K.unique())
     full_idx = pd.MultiIndex.from_product([DS, NS_TABLE, KS], names=IDX3)
     ser = {ALG_ON: percell(Q, "numba_online_ls", None, col),
@@ -190,7 +190,7 @@ def comparison_table(Q, col, name):
 
 
 def by_batch_fraction_table(Q):
-    """Mini-Batch mean-of-50 NMI across batch fractions (Lloyd and Online have none)."""
+    """Hogwild mean-of-50 NMI across batch fractions (Lloyd and Online have none)."""
     DS, KS = sorted(Q.d.unique()), sorted(Q.K.unique())
     full_idx = pd.MultiIndex.from_product([DS, NS_TABLE, KS], names=IDX3)
     ser = {f"$p = {p:g}$": percell(Q, "jax_mb_cert_f64", p, "nmi_mean") for p in GRID_PROPS}
@@ -203,22 +203,22 @@ def by_batch_fraction_table(Q):
 def check(m1, m2, mp, mrp):
     """Recompute the numbers the paper's text quotes about these tables."""
     d1 = m1[DIFF]
-    print(f"  mean_of_50     MB - O: {d1.min():+.4f} to {d1.max():+.4f}; "
+    print(f"  mean_of_50     Hogwild - Online: {d1.min():+.4f} to {d1.max():+.4f}; "
           f"largest |mean difference| {d1.abs().max():.4f} (text: 0.0073)")
     ll1 = (m1[ALG_LL] - m1[ALG_ON])
     print(f"                 Lloyd below Online in {int((ll1 < 0).sum())}/{len(ll1)} regimes")
     d2 = m2[DIFF]
-    print(f"  bestof50       MB - O: {d2.min():+.4f} to {d2.max():+.4f}")
+    print(f"  bestof50       Hogwild - Online: {d2.min():+.4f} to {d2.max():+.4f}")
     spread = mp.max(axis=1) - mp.min(axis=1)
     print(f"  by_batch_frac  largest spread across p within a row: {spread.max():.4f} "
           f"(caption: no row varies by more than 0.009)")
     drp = mrp[DIFF]
     i = mrp[ALG_LL].idxmin()
-    print(f"  mean_of_50_rp  MB - O: {drp.min():+.4f} to {drp.max():+.4f}, "
+    print(f"  mean_of_50_rp  Hogwild - Online: {drp.min():+.4f} to {drp.max():+.4f}, "
           f"|difference| < 0.01 in {int((drp.abs() < 0.01).sum())}/{len(drp)} regimes")
     print(f"                 lowest Lloyd mean NMI {mrp.loc[i, ALG_LL]:.4f} at (d, n, K) = "
           f"{tuple(int(x) for x in i)}, "
-          f"where Mini-Batch scored {mrp.loc[i, ALG_MB]:.4f} (text: 0.0829 / 0.9714)")
+          f"where Hogwild scored {mrp.loc[i, ALG_MB]:.4f} (text: 0.0829 / 0.9714)")
 
 
 def main():

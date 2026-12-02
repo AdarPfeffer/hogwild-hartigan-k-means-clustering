@@ -4,11 +4,11 @@
 \centering
 \small
 \setlength{\tabcolsep}{4pt}
-\caption{Mean NMI of 5000 trials per regime for selected regimes. Each mean value is given within one standard deviation of the mean NMI for each dataset in the regime. Last column shows the mean difference of the mean NMI of the 100 datasets run per regime, within on standard deviation of the differences. We report Mini-Batch's statistics only at $p = 0.75$, but there is no measurable or consistent difference between proportions. Online and Mini-Batch experience little disagreement, with the mean difference never exceeding 0.01}
+\caption{Mean NMI of 5000 trials per regime for selected regimes. Each mean value is given within one standard deviation of the mean NMI for each dataset in the regime. Last column shows the mean difference of the mean NMI of the 100 datasets run per regime, within on standard deviation of the differences. We report Hogwild's statistics only at $p = 0.75$, but there is no measurable or consistent difference between proportions. Online and Hogwild experience little disagreement, with the mean difference never exceeding 0.01}
 \label{tab:quality_mean_of_50}
 \begin{tabular}{rrrcccc}
 \toprule
-$d$ & $n$ & $K$ & Online & Mini-Batch ($p = 0.75$) & Lloyd & MB $-$ O (Mean Difference) \\
+$d$ & $n$ & $K$ & Online & Hogwild ($p = 0.75$) & Lloyd & Hogwild $-$ Online (Mean Difference) \\
 \midrule
   $100$ & $565$ & $4$ & $0.8411 \pm 0.0369$ & $0.8405 \pm 0.0371$ & $0.8064 \pm 0.0374$ & $-0.0007 \pm 0.0061$ \\
    &  & $8$ & $0.7498 \pm 0.0389$ & $0.7503 \pm 0.0383$ & $0.5970 \pm 0.0531$ & $+0.0005 \pm 0.0084$ \\
