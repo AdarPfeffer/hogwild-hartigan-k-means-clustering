@@ -1,13 +1,13 @@
-# Batch and Mini-Batch Hartigan k-means: code and data
+# Simultaneous and Hogwild Hartigan k-means: code and data
 
 Code, raw results and figure/table scripts for the paper's numerical experiments:
 
-* **Batch Hartigan failure modes** (paper Section 5.1) — how often Hartigan's criterion applied to
+* **Simultaneous Hartigan failure modes** (paper Section 5.1) — how often Hartigan's criterion applied to
   the whole dataset at once ends in an empty cluster or an infinite loop.
-* **Mini-Batch Hartigan runtime and quality** (Section 5.2 and the Appendix) — certified
-  Mini-Batch Hartigan on CPU (Numba) and GPU (JAX) against Online Hartigan (Numba on CPU, JAX on
-  GPU) and the original Fortran 77 implementation (AS 136), and Lloyd's algorithm for quality.
-* **Precision** (Section 3.3.3) — AS 136 in float64 vs float32.
+* **Hogwild Hartigan runtime and quality** (Section 5.2 and the Appendix) — certified
+  Hogwild Hartigan on CPU (Numba) and GPU (JAX) against Online Hartigan (Numba on CPU, JAX on
+  GPU) and Burkardt's double-precision Fortran implementation of AS 136, and Lloyd's algorithm for quality.
+* **Precision** (Section 4.2.3) — AS 136 in float64 vs float32.
 
 Every result file the paper draws on is shipped, gzipped, next to the script that plots or
 tabulates it, and the Slurm job that produced it is in the matching `experiments/jobs/`.
@@ -27,9 +27,9 @@ batch_hartigan_tests/
 
 minibatch_hartigan_tests/
   experiments/            bestof_init_benchmark.py   the runtime/quality benchmark driver
-                          mini_batch.py, streamed_hartigan.py          Numba Mini-Batch / Online
+                          mini_batch.py, streamed_hartigan.py          Numba Hogwild / Online
                           jax_minibatch_hartigan.py, _lloyd.py,
-                          _common_functions_for_minibatch.py           JAX Mini-Batch / Lloyd
+                          _common_functions_for_minibatch.py           JAX Hogwild / Lloyd
                           jax_streamed_hartigan.py,
                           common_functions_for_streamed.py             JAX Online
                           init_schemes.py, merge_bestof_csv.py, compare_bestof_rows.py
@@ -52,21 +52,21 @@ minibatch_hartigan_tests/
 
 | Paper | Produced by | File |
 |---|---|---|
-| Fig. `Figure 1: Empty Clusters` | `batch_hartigan_tests/results/main_failure_plots.ipynb` | `batch_hartigan_tests/results/figures/main_zero_rate.png` |
+| Fig. `fig:empty-clusters-low-d` (Appendix) | `batch_hartigan_tests/results/main_failure_plots.ipynb` | `batch_hartigan_tests/results/figures/main_zero_rate.png` |
 | Fig. `fig:empty-cluster-high-d` | `batch_hartigan_tests/results/make_failure_plots_jax.py` | `batch_hartigan_tests/results/figures/failure_zero_rate_jax.png` |
-| Fig. `fig:infinite-loops-low-d` | `main_failure_plots.ipynb` | `batch_hartigan_tests/results/figures/main_loop_rate.png` |
+| Fig. `fig:infinite-loops-low-d` (Appendix) | `main_failure_plots.ipynb` | `batch_hartigan_tests/results/figures/main_loop_rate.png` |
 | Fig. `fig:infinite-loops-high-d` | `make_failure_plots_jax.py` | `batch_hartigan_tests/results/figures/failure_loop_rate_jax.png` |
 | Fig. `fig:runtime-to-convergence` | `minibatch_hartigan_tests/results/analysis.ipynb` | `minibatch_hartigan_tests/results/runtime/runtime_to_convergence_f64.png` |
-| Fig. `fig:runtime-single-iteration` | `analysis.ipynb` | `minibatch_hartigan_tests/results/runtime/runtime_per_iteration_f64.png` |
+| Fig. `fig:runtime-per-it` | `analysis.ipynb` | `minibatch_hartigan_tests/results/runtime/runtime_per_iteration_f64.png` |
 | Tab. `tab:quality_mean_of_50` | `minibatch_hartigan_tests/results/make_quality_tables_tex.py` | `minibatch_hartigan_tests/results/quality/quality_mean_of_50.tex` |
 | Tab. `tab:quality_bestof50` | `make_quality_tables_tex.py` | `minibatch_hartigan_tests/results/quality/quality_bestof50.tex` |
 | Fig. `fig:iteration-counts` (Appendix) | `analysis.ipynb` | `minibatch_hartigan_tests/results/runtime/iterations_to_convergence_f64.png` |
 | Fig. `fig:heatmap-runtime` (Appendix) | `analysis.ipynb` | `minibatch_hartigan_tests/results/runtime/jax_speedup_heatmap_vs_as136.png` |
-| Fig. (Appendix): runtime to convergence across batch fractions | `analysis.ipynb` | `minibatch_hartigan_tests/results/runtime/runtime_to_convergence_by_batch_fraction_f64.png` |
+| Fig. `fig:runtime-by-p` (Appendix) | `analysis.ipynb` | `minibatch_hartigan_tests/results/runtime/runtime_to_convergence_by_batch_fraction_f64.png` |
 | Tab. `tab:quality_by_batch_fraction_mean` (Appendix) | `make_quality_tables_tex.py` | `minibatch_hartigan_tests/results/quality/quality_by_batch_fraction_mean.tex` |
 | Fig. `fig:random-partition-runtime` (Appendix) | `analysis.ipynb` | `minibatch_hartigan_tests/results/random_partition/runtime_to_convergence_random_partition.png` |
 | Tab. `tab:quality_mean_of_50_rp` (Appendix) | `make_quality_tables_tex.py` | `minibatch_hartigan_tests/results/random_partition/quality_mean_of_50_rp.tex` |
-| Section 3.3.3 (Precision) | `minibatch_hartigan_tests/experiments/fortran/fp_precision_compare.py`, `fp_untouched_check.py` | `minibatch_hartigan_tests/results/precision/` |
+| Section 4.2.3 (Precision) | `minibatch_hartigan_tests/experiments/fortran/fp_precision_compare.py`, `fp_untouched_check.py` | `minibatch_hartigan_tests/results/precision/` |
 
 ## Data
 
@@ -87,7 +87,7 @@ Every shipped `.csv.gz` decompresses to exactly the file the analysis was run on
 `bestof_jaxtime_*` and `bestof_*lloyd_*` are the job's part files concatenated under one header,
 so their rows are byte-for-byte what the jobs wrote; `bestof_cpu_full` and `bestof_online_jax_*`
 were merged with `merge_bestof_csv.py` and `results_jax` with `merge_jax_shards.py` (all through
-pandas; in `bestof_cpu_full` a proportion of `-1` reads `-1.0`). Each Mini-Batch Hartigan row is one dataset at one batch
+pandas; in `bestof_cpu_full` a proportion of `-1` reads `-1.0`). Each Hogwild Hartigan row is one dataset at one batch
 fraction (`proportion`; −1 for algorithms without one) and summarizes its 50 starting partitions:
 `nmi_*`, `sse_*`, `nmi_at_min_sse` (quality), `conv_*_s` (time to convergence, including
 initialization), `singleit_*_s` (post-initialization time per iteration or epoch; for AS 136,
@@ -114,7 +114,7 @@ These overwrite the shipped figures and tables in place. With the package versio
 
 ## Re-running the experiments
 
-All Mini-Batch, Lloyd and high-dimensional Batch Hartigan data were produced on a Slurm cluster.
+All Hogwild, Lloyd and high-dimensional Simultaneous Hartigan data were produced on a Slurm cluster.
 The jobs in `*/experiments/jobs/` are submitted from the repository root
 (`sbatch minibatch_hartigan_tests/experiments/jobs/<job>.job`). They assume the repository is at
 `$HOME/kmeans-paper-repo` (override with `REPO=...`), a conda environment named
@@ -122,7 +122,7 @@ The jobs in `*/experiments/jobs/` are submitted from the repository root
 cluster. The GPU jobs ran with jax/jaxlib 0.10.2 (CUDA 12), equinox 0.13.8, cryojax 0.5.6,
 jaxtyping 0.3.11, numba 0.60.0 and numpy 2.0.2 (Python 3.11); `jax_online_exact` and its gate
 (`experiments/tests/gate_jax_online_exact.py`) need equinox and cryojax, which
-`requirements.txt` (the figure-regeneration environment) leaves out. The Mini-Batch and precision jobs write fresh outputs next to the shipped ones as plain
+`requirements.txt` (the figure-regeneration environment) leaves out. The Hogwild and precision jobs write fresh outputs next to the shipped ones as plain
 `.csv` parts, and `--resume` only looks at those parts, never at the shipped `.csv.gz` files.
 `run_simulation_jax.job` writes its shard CSVs into `batch_hartigan_tests/experiments/`; the merge
 command in its header writes `batch_hartigan_tests/results/data/results_jax.csv`.
@@ -143,13 +143,13 @@ KMEANS_SMOKE=1 python minibatch_hartigan_tests/experiments/bestof_init_benchmark
 the full sweep.
 
 **Determinism.**
-* Mini-Batch Hartigan study: datasets, starting partitions and batch draws are seeded per
+* Hogwild Hartigan study: datasets, starting partitions and batch draws are seeded per
   `(d, N, K, dataset, start, batch fraction)`, so any cell can be re-run on its own.
 * JAX: the shipped rows come from a JAX version in which `jax_threefry_partitionable` defaults to
   `True`. On older JAX (e.g. 0.4.30) set `JAX_THREEFRY_PARTITIONABLE=1` to get the same random
-  stream. With it, re-running regimes of the high-dimensional Batch Hartigan sweep on CPU
+  stream. With it, re-running regimes of the high-dimensional Simultaneous Hartigan sweep on CPU
   reproduces their `results_jax.csv` rows exactly.
-* The low-dimensional Batch Hartigan sweep draws its per-trial seeds from NumPy's unseeded
+* The low-dimensional Simultaneous Hartigan sweep draws its per-trial seeds from NumPy's unseeded
   global generator, so a re-run reproduces the grid and the rates up to Monte-Carlo noise, not
   the exact counts.
 
