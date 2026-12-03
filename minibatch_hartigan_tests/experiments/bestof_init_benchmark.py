@@ -315,7 +315,7 @@ def _jax_ctx():
         _JAXCTX = dict(
             jax=jax, jnp=jnp,
             run_mb_cert=run_minibatch_hartigan_kmeans_certified,
-            jit_step=jax.jit(_minibatch_hartigan_step, static_argnums=(2, 3)),
+            jit_step=jax.jit(_minibatch_hartigan_step, static_argnums=(2,)),
             would_any_move=_would_any_move,
             assign=jx_assign, centroids=jx_centroids,
             run_lloyd=run_lloyd_kmeans)
@@ -323,29 +323,27 @@ def _jax_ctx():
 
 
 def _mb_params(n, K, proportion):
-    """(batch_size, patience, tolerance) — delegates to mini_batch.mb_batch_params so the JAX
-    path uses the SAME leave-one-per-cluster cap and effective-proportion patience as numba."""
+    """(batch_size, patience) — delegates to mini_batch.mb_batch_params so the JAX path uses
+    the SAME leave-one-per-cluster cap and effective-proportion patience as numba."""
     from mini_batch import mb_batch_params
-    bs, patience = mb_batch_params(n, K, proportion)
-    tol = math.floor(0.01 * n)
-    return bs, patience, tol
+    return mb_batch_params(n, K, proportion)
 
 
 def _epoch2_mb_jax(J, dj, ij, key, proportion, repeats):
     jax, jnp = J["jax"], J["jnp"]
     n, K = dj.shape[0], ij.shape[0]
-    bs, _patience, tol = _mb_params(n, K, proportion)
+    bs, _patience = _mb_params(n, K, proportion)
     labels0 = J["assign"](ij, dj)
     cents0 = J["centroids"](dj, labels0, K)
     carry = (cents0, labels0, jnp.asarray(0.0), jnp.asarray(0), jnp.asarray(0), key)
     jax.block_until_ready(carry)
-    ref = J["jit_step"](carry, dj, bs, tol)          # priming rep (compiles), untimed
+    ref = J["jit_step"](carry, dj, bs)              # priming rep (compiles), untimed
     jax.block_until_ready(ref)
     ref_c, ref_l = np.asarray(ref[0]).tobytes(), np.asarray(ref[1]).tobytes()
     total = 0.0
     for _ in range(repeats):
         t0 = time.perf_counter()
-        out = J["jit_step"](carry, dj, bs, tol)
+        out = J["jit_step"](carry, dj, bs)
         jax.block_until_ready(out)
         total += time.perf_counter() - t0
         if np.asarray(out[0]).tobytes() != ref_c or np.asarray(out[1]).tobytes() != ref_l:
@@ -353,15 +351,15 @@ def _epoch2_mb_jax(J, dj, ij, key, proportion, repeats):
     return total / repeats
 
 
-# XLA compiles a fresh executable per (shape, batch_size, patience, max_iters, tolerance).
+# XLA compiles a fresh executable per (shape, batch_size, patience, max_iters).
 # Every JAX runner is warmed by _warm_jax_runner (below), called from process_dataset: it runs
 # the runner's own timed code path once, untimed, so exactly the executables the timed calls
 # use are compiled before the clock starts -- and nothing they don't use (numba, by contrast,
 # compiles per type-signature and is covered by warmup_numba).
 #
 # An earlier warm-up compiled a fixed list of executables that did not match the certified
-# runner (it built tolerance=floor(0.01*n) and max_iters=2 variants, while the timed call uses
-# _resume_minibatch_inner with max_iters=CERT_MAX_ITERS, tolerance=0, plus _would_any_move), so
+# runner (other static arguments, e.g. max_iters=2, while the timed call uses
+# _resume_minibatch_inner with max_iters=CERT_MAX_ITERS plus _would_any_move), so
 # for n >= 100 the first timed start per (process, shape, proportion) compiled inside the clock.
 # The shipped JAX timings (bestof_jaxtime_*_29208159) were produced with _warm_jax_runner and
 # tests/gate_jax_compile_in_clock.py proves no compile fires inside a timed start.
@@ -373,7 +371,7 @@ def _warm_jax_runner(impl, runner, scheme, prep, d, n, K, dataset_id, pi, propor
 
     Runs the runner itself once, untimed, on this very dataset, and discards the result. The
     timed starts that follow then reuse the executables it compiled: same shapes, same static
-    arguments (batch size, patience, max_iters, tolerance), same init path (random centroid or
+    arguments (batch size, patience, max_iters), same init path (random centroid or
     random partition), and nothing else is compiled. Once per process per (impl, scheme, n, d,
     K, proportion) -- everything an XLA compile key can depend on here.
 
@@ -404,8 +402,7 @@ def run_jax_mb_cert(scheme, prep, K, i_seed, proportion, m_seed, R):
     (return_postinit=True) covers the mini-batch iterations and the certificate checks they
     trigger, and excludes initialization (the nearest-centroid assignment, or the supplied
     partition's block means). singleit_s = postinit / n_iters, where n_iters counts mini-batch
-    iterations only -- the same definition numba_mb_cert uses. (Until 2026-10-11 it came from a
-    separate tolerance-stopped rerun of each start; that rerun is gone.)
+    iterations only -- the same definition numba_mb_cert uses.
     """
     from init_schemes import (ASSIGNMENT_SCHEMES, select_init_centroids,
                               select_init_partition)
@@ -482,7 +479,7 @@ def run_jax_online_exact(scheme, prep, K, i_seed, proportion, m_seed, R):
     convergence, the counterpart of numba_online_ls, and the same-card, same-precision
     algorithm control for jax_mb_cert.
 
-    STOPPING RULE. Only a full epoch that moves zero points ends the run (tolerance = 0 in
+    STOPPING RULE. Only a full epoch that moves zero points ends the run (as in
     resume_streamed_hartigan, the run_hartigan_kmeans_exact rule). Online Hartigan visits every
     point once per epoch, so a zero-move epoch has evaluated every point against the current
     centres and moved none: it IS the fixed-point certificate, and no separate check is needed.
@@ -526,7 +523,7 @@ def run_jax_online_exact(scheme, prep, K, i_seed, proportion, m_seed, R):
         carry = J["init_carry"](dj, ij)
     jax.block_until_ready(carry)           # initial state ready before the post-init clock
     t_post = time.perf_counter()
-    carry = J["resume"](carry, dj, maxit, 0)                       # tolerance 0: exact
+    carry = J["resume"](carry, dj, maxit)                          # exact fixed point
     jax.block_until_ready(carry)
     t_loop = time.perf_counter()
     loss = J["loss"](dj, carry.centers, carry.labels)              # final-state loss, as the

@@ -270,7 +270,7 @@ def _sample_batch_holdout(key, old_labels, K, n, batch_size):
     return order[:batch_size]
 
 
-def _minibatch_hartigan_step(carry, data, batch_size, tolerance):
+def _minibatch_hartigan_step(carry, data, batch_size):
     centroids, old_labels, loss, counter, quiet, key = carry
 
     key, subkey = jax.random.split(key)
@@ -288,7 +288,7 @@ def _minibatch_hartigan_step(carry, data, batch_size, tolerance):
     # loss carried unchanged; computed once after the loop (run_minibatch_hartigan_kmeans),
     # not every pass — the stop condition only reads counter/quiet.
     moved_count = jnp.sum(labels != old_labels)     # points that changed cluster this pass
-    quiet = jnp.where(moved_count > tolerance, 0, quiet + 1)   # tolerate small residual churn
+    quiet = jnp.where(moved_count > 0, 0, quiet + 1)   # quiet only when no point moved
     return (centroids, labels, loss, counter + 1, quiet, key)
 
 
@@ -308,9 +308,8 @@ def _minibatch_hartigan_stop_condition(carry, patience, max_steps):
     return cond1 & cond2
 
 
-@partial(jax.jit, static_argnums=(3, 4, 5, 6))
-def _run_minibatch_hartigan_inner(data, init_centroids, key, batch_size, patience, max_iters,
-                                  tolerance):
+@partial(jax.jit, static_argnums=(3, 4, 5))
+def _run_minibatch_hartigan_inner(data, init_centroids, key, batch_size, patience, max_iters):
     init_labels = assign_clusters(init_centroids, data)
     init_centroids = compute_centroids(data, init_labels, init_centroids.shape[0])
 
@@ -325,7 +324,7 @@ def _run_minibatch_hartigan_inner(data, init_centroids, key, batch_size, patienc
     )
     return jax.lax.while_loop(
         cond_fun=lambda c: _minibatch_hartigan_stop_condition(c, patience, max_steps=max_iters),
-        body_fun=lambda c: _minibatch_hartigan_step(c, data, batch_size, tolerance),
+        body_fun=lambda c: _minibatch_hartigan_step(c, data, batch_size),
         init_val=carry,
     )
 
@@ -336,7 +335,6 @@ def run_minibatch_hartigan_kmeans(
     key: PRNGKeyArray,
     proportion: Float,
     max_iters: Int = 1000,
-    tolerance_fraction: Float = 0.01,
 ) -> Tuple[Float[Array, "K d"], Int[Array, " n"], Float, Int]:
     """
     Run k-means clustering using mini-batch Hartigan's algorithm.
@@ -344,9 +342,9 @@ def run_minibatch_hartigan_kmeans(
     Each pass reassigns a random ``batch_size = ceil(proportion * n)`` subset of the points
     by the Hartigan transfer cost and recomputes every centroid from the full assignment.
     Convergence mirrors the numpy/numba reference (``mini_batch.py``): the run stops after
-    ``patience`` CONSECUTIVE quiet passes, where a pass is quiet when it moves at most
-    ``tolerance = floor(tolerance_fraction * n)`` sampled points (the quiet counter resets
-    the moment a pass moves more than that), and ``patience = ceil(1 / proportion**2)`` for
+    ``patience`` CONSECUTIVE quiet passes, where a pass is quiet when it moves no point
+    (the quiet counter resets the moment a pass moves one), and
+    ``patience = ceil(1 / proportion**2)`` for
     ``proportion > 0.33`` and ``10`` otherwise.
 
     **Arguments**:
@@ -356,9 +354,6 @@ def run_minibatch_hartigan_kmeans(
         key: A JAX PRNG key driving the per-pass subset sampling.
         proportion: Fraction of points reassigned per pass (0 < proportion <= 1).
         max_iters: maximum number of iterations.
-        tolerance_fraction: A pass counts toward the quiet streak when it moves at most
-            floor(tolerance_fraction * n) points. Default 0.01 (1% of the data size);
-            0.0 recovers the classic zero-move rule.
 
     **Returns**:
         A tuple containing:
@@ -374,31 +369,28 @@ def run_minibatch_hartigan_kmeans(
     batch_size = min(max(1, math.ceil(proportion * n)), max(1, n - K))
     _p_eff = batch_size / n
     patience = math.ceil(1.0 / _p_eff ** 2) if _p_eff > 0.33 else 10
-    tolerance = math.floor(tolerance_fraction * n)          # 1% of data size by default
 
-    # data/init/key are TRACED args to the jitted inner (batch_size/patience/max_iters/
-    # tolerance are static), so the while_loop compiles once per (shape, batch_size,
-    # patience, max_iters, tolerance) and is reused across calls — no per-call
-    # recompilation on new data.
+    # data/init/key are TRACED args to the jitted inner (batch_size/patience/max_iters are
+    # static), so the while_loop compiles once per (shape, batch_size, patience, max_iters)
+    # and is reused across calls — no per-call recompilation on new data.
     centroids, labels, _loss, counter, _quiet, _key = _run_minibatch_hartigan_inner(
-        data, init_centroids, key, batch_size, patience, max_iters, tolerance
+        data, init_centroids, key, batch_size, patience, max_iters
     )
     loss = compute_loss(data, centroids, labels)   # computed once from the final state
     return centroids, labels, loss, counter
 
 
 ##################### Certified mini-batch (true-convergence) #####################
-# The patience/tolerance stop above is a heuristic: a streak of quiet passes over random
-# batches proves nothing about the unsampled points. The certified wrapper below keeps
-# the identical mini-batch dynamics but (a) removes tolerance entirely (a pass counts as
-# quiet only when it moves NOTHING) and (b) converts the quiet streak into a trigger for
-# an exact fixed-point CHECK over all n points; only that check can declare convergence.
+# The patience stop above is a heuristic: a streak of quiet passes over random batches
+# proves nothing about the unsampled points. The certified wrapper below keeps the
+# identical mini-batch dynamics but converts the quiet streak into a trigger for an exact
+# fixed-point CHECK over all n points; only that check can declare convergence.
 # The policy mirrors mini_batch.mini_batch_hartigan_nb_certified (numba) and the
 # *_certified entry points in cuda/ — keep the three in sync.
 
 
-@partial(jax.jit, static_argnums=(2, 3, 4, 5))
-def _resume_minibatch_inner(carry, data, batch_size, patience, max_iters, tolerance):
+@partial(jax.jit, static_argnums=(2, 3, 4))
+def _resume_minibatch_inner(carry, data, batch_size, patience, max_iters):
     """The same while_loop as _run_minibatch_hartigan_inner, but taking the loop carry
     as an argument instead of building it — so the host can pause at a quiet streak,
     run the certificate, and re-enter with the SAME compiled executable (jit compiles
@@ -406,7 +398,7 @@ def _resume_minibatch_inner(carry, data, batch_size, patience, max_iters, tolera
     return jax.lax.while_loop(
         cond_fun=lambda c: _minibatch_hartigan_stop_condition(c, patience,
                                                               max_steps=max_iters),
-        body_fun=lambda c: _minibatch_hartigan_step(c, data, batch_size, tolerance),
+        body_fun=lambda c: _minibatch_hartigan_step(c, data, batch_size),
         init_val=carry,
     )
 
@@ -436,9 +428,8 @@ def run_minibatch_hartigan_kmeans_certified(
     return_postinit: bool = False,
 ) -> Tuple[Float[Array, "K d"], Int[Array, " n"], Float, Int, bool]:
     """
-    Mini-batch Hartigan with a TRUE-convergence certificate. Note there is NO
-    tolerance parameter — deliberately: tolerance is a heuristic, and this function's
-    contract is exactness. A pass is quiet only when it moves zero points; `patience`
+    Mini-batch Hartigan with a TRUE-convergence certificate. A pass is quiet only when
+    it moves zero points; `patience`
     consecutive quiet passes merely TRIGGER a fixed-point check over all n points
     (~the cost of one proportion=1.0 pass), and convergence is declared only when
     that check finds no would-mover. On a failed check the movers are NOT applied
@@ -494,9 +485,8 @@ def run_minibatch_hartigan_kmeans_certified(
 
     certified = False
     while True:
-        # run mini-batch passes until a quiet streak or the budget (tolerance=0:
-        # quiet passes are zero-move passes)
-        carry = _resume_minibatch_inner(carry, data, batch_size, patience, max_iters, 0)
+        # run mini-batch passes until a quiet streak (zero-move passes) or the budget
+        carry = _resume_minibatch_inner(carry, data, batch_size, patience, max_iters)
         centroids, labels, loss, counter, quiet, key = carry
         if int(quiet) < patience:
             break                          # budget exhausted without a quiet streak

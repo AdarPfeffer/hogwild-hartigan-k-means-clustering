@@ -203,13 +203,12 @@ def compare_mini_batch(data, centroids, assigns, amount_of_clusters, batch_size,
 
 
 def mini_batch_hartigan(data, init_centers, centroids, amount_of_clusters, rng,
-                        proportion=0.5, max_iter=500, tolerance_fraction=0.01):
+                        proportion=0.5, max_iter=500):
     """Run mini-batch Hartigan until convergence, empty cluster, or the budget.
 
     Convergence: `patience` CONSECUTIVE quiet passes, where a pass is quiet when it
-    reassigns at most tolerance = floor(tolerance_fraction * n) sampled points (the
-    quiet counter resets the moment a pass moves more than that; tolerance_fraction=0.0
-    recovers the classic zero-move rule). `patience` is derived from `proportion` --
+    reassigns no sampled point (the quiet counter resets the moment a pass moves one).
+    `patience` is derived from `proportion` --
     ceil(1 / proportion**2) above 0.33, else 10 -- so a smaller subset (less coverage
     per pass) demands a longer quiet streak.
 
@@ -227,8 +226,6 @@ def mini_batch_hartigan(data, init_centers, centroids, amount_of_clusters, rng,
                             `data`/`init_centers`; also drives the sampling)
         proportion:         fraction of points reassigned per pass (0 < p <= 1)
         max_iter:           per-trial iteration budget
-        tolerance_fraction: a pass is quiet when it moves at most
-                            floor(tolerance_fraction * n) points (0.0 = zero-move rule)
 
     Returns (alphabetical):
         assigns:   (n,) final assignments
@@ -239,7 +236,6 @@ def mini_batch_hartigan(data, init_centers, centroids, amount_of_clusters, rng,
     n = len(data)
     # leave-one-per-cluster constraint: batch_size <= n - K (see sample_batch_holdout)
     batch_size, patience = mb_batch_params(n, amount_of_clusters, proportion)
-    tolerance = math.floor(tolerance_fraction * n)   # 1% of data size by default
 
     # Initial assignment: each point to its nearest initial center.
     assigns = compare_init(data, init_centers)
@@ -255,7 +251,7 @@ def mini_batch_hartigan(data, init_centers, centroids, amount_of_clusters, rng,
         counter += 1
         if zero:
             return assigns, centroids, counter, zero
-        if moved <= tolerance:
+        if moved == 0:
             quiet += 1
             if quiet >= patience:
                 return assigns, centroids, counter, zero
@@ -296,16 +292,14 @@ def _mini_batch_sweep(data, centroids, cluster_populations, batch_idx, assigns, 
 
 
 def mini_batch_hartigan_nb(data, init_centers, centroids, amount_of_clusters, rng,
-                           proportion=0.5, max_iter=500, tolerance_fraction=0.01,
-                           diag=None):
+                           proportion=0.5, max_iter=500, diag=None):
     """Numba-accelerated mini-batch Hartigan. Same signature/semantics as
     mini_batch_hartigan; the hot compute (init via assign_labels_lloyd_all, the per-batch
     sweep, and the centroid recompute via compute_centroids_np) is jit'd, while the driver
     stays Python so `rng` is a numpy Generator used for sampling (never created inside).
     Convergence counts consecutive quiet batches toward `patience`, where a batch is quiet
-    when it moves at most tolerance = floor(tolerance_fraction * n) points; the snapshot
-    `old_labels` refreshes EVERY pass so the count is per-pass movement, not drift against
-    a stale snapshot (at tolerance 0 this is behavior-identical to the classic rule).
+    when it moves no point; the snapshot `old_labels` refreshes EVERY pass so the count is
+    per-pass movement, not drift against a stale snapshot.
 
     Returns (alphabetical):
         assigns:   (n,) final assignments
@@ -316,7 +310,6 @@ def mini_batch_hartigan_nb(data, init_centers, centroids, amount_of_clusters, rn
     n = len(data)
     # leave-one-per-cluster constraint: batch_size <= n - K (see sample_batch_holdout)
     batch_size, patience = mb_batch_params(n, amount_of_clusters, proportion)
-    tolerance = math.floor(tolerance_fraction * n)   # 1% of data size by default
 
     assigns = assign_labels_lloyd_all(init_centers, data)
     centroids = compute_centroids_np(data, assigns, centroids)
@@ -344,7 +337,7 @@ def mini_batch_hartigan_nb(data, init_centers, centroids, amount_of_clusters, rn
             _trk.write(diag, counter, max_iter)
         moved_count = int(np.sum(assigns != old_labels))
         old_labels = assigns.copy()          # snapshot EVERY pass -> per-pass movement
-        if moved_count <= tolerance:
+        if moved_count == 0:
             quiet += 1
             if quiet >= patience:
                 return assigns, centroids, counter, zero
@@ -354,10 +347,9 @@ def mini_batch_hartigan_nb(data, init_centers, centroids, amount_of_clusters, rn
 
 
 # --- Certified mini-batch: live-set stamps + TRUE-convergence certificate -------------
-# The patience/tolerance heuristic above stops on a streak of quiet passes, which proves
-# nothing about unsampled points. mini_batch_hartigan_nb_certified keeps the identical
-# mini-batch dynamics but (a) removes tolerance entirely (quiet means moved == 0), and
-# (b) when the quiet streak fires, runs a fixed-point CHECK over all n points (applying
+# The patience heuristic above stops on a streak of quiet passes, which proves nothing
+# about unsampled points. mini_batch_hartigan_nb_certified keeps the identical mini-batch
+# dynamics but, when the quiet streak fires, runs a fixed-point CHECK over all n points (applying
 # nothing): only a pass of zero would-movers counts as convergence — the same fixed-point
 # condition the online algorithm converges to. AS 136-style stamps make repeated checks
 # cheap: a point is re-evaluated against a cluster only if that cluster changed since the
@@ -440,10 +432,9 @@ def _is_fixed_point(data, centroids, cluster_populations, assigns,
 def mini_batch_hartigan_nb_certified(data, init_centers, centroids, amount_of_clusters,
                                      rng, proportion=0.5, max_iter=500, certify=True,
                                      diag=None):
-    """Mini-batch Hartigan with a TRUE-convergence certificate (no tolerance parameter
-    — deliberately: tolerance is a heuristic and this function's contract is exactness).
+    """Mini-batch Hartigan with a TRUE-convergence certificate.
 
-    Identical mini-batch dynamics to mini_batch_hartigan_nb with tolerance_fraction=0.0
+    Identical mini-batch dynamics to mini_batch_hartigan_nb
     (same rng stream, same passes — enforced bitwise by test_live_sets.py). `patience`
     consecutive zero-move passes now merely TRIGGER the certificate; convergence is
     declared only when a fixed-point check over all n points finds no would-mover. On a
@@ -491,7 +482,7 @@ def mini_batch_hartigan_nb_certified(data, init_centers, centroids, amount_of_cl
         counter += 1
         if diag is not None:                 # refreshed every pass -> valid on every return path
             _trk.write(diag, counter, max_iter)
-        if moved == 0:                       # no tolerance: quiet means QUIET
+        if moved == 0:                       # quiet means no point moved
             quiet += 1
             if quiet >= patience:
                 if not certify:
@@ -582,7 +573,7 @@ def mini_batch_hartigan_nb_certified_timed(data, init_centers, centroids,
         counter += 1
         if diag is not None:                 # refreshed every pass -> valid on every return path
             _trk.write(diag, counter, max_iter)
-        if moved == 0:                       # no tolerance: quiet means QUIET
+        if moved == 0:                       # quiet means no point moved
             quiet += 1
             if quiet >= patience:
                 if not certify:

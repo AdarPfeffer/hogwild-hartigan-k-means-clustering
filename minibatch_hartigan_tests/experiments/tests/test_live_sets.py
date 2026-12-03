@@ -4,9 +4,8 @@ certified mini-batch driver (mini_batch.mini_batch_hartigan_nb_certified).
 The contract under test:
   * ONLINE: run_hartigan_kmeans_ls is BIT-IDENTICAL to run_hartigan_kmeans — same labels,
     bitwise-same centroids, same loss, same n_iters, on every regime, at every pass.
-  * MINI-BATCH: certify=False is bit-identical to mini_batch_hartigan_nb with
-    tolerance_fraction=0.0 (the only apples-to-apples setting — the certified driver has
-    no tolerance by design); certify=True returns certified=True only at a TRUE fixed
+  * MINI-BATCH: certify=False is bit-identical to mini_batch_hartigan_nb (the plain
+    zero-move driver); certify=True returns certified=True only at a TRUE fixed
     point, validated by an INDEPENDENT vectorized numpy checker.
 
     python -m pytest minibatch_hartigan_tests/experiments/tests/test_live_sets.py -v
@@ -265,13 +264,12 @@ def test_online_fixed_point():
 
 
 def test_mb_equivalence():
-    # certify=False must be bit-identical to the old driver at tolerance 0
+    # certify=False must be bit-identical to the plain zero-move driver
     for reg in REGIMES:
         data, init, K = _make(reg)
         for p in (0.25, 0.5, 0.75, 0.9, 1.0):
             a0, c0, n0, z0 = mini_batch_hartigan_nb(
-                data, init.copy(), init.copy(), K, np.random.default_rng(42), p, 500,
-                tolerance_fraction=0.0)
+                data, init.copy(), init.copy(), K, np.random.default_rng(42), p, 500)
             a1, c1, cert, n1, z1 = mini_batch_hartigan_nb_certified(
                 data, init.copy(), init.copy(), K, np.random.default_rng(42), p, 500,
                 certify=False)
@@ -288,8 +286,7 @@ def test_mb_certificate_validity():
         data, init, K = _make(reg)
         for p in (0.25, 0.5, 0.9, 1.0):
             a0, c0, n0, z0 = mini_batch_hartigan_nb(
-                data, init.copy(), init.copy(), K, np.random.default_rng(9), p, 2000,
-                tolerance_fraction=0.0)
+                data, init.copy(), init.copy(), K, np.random.default_rng(9), p, 2000)
             a1, c1, cert, n1, z1 = mini_batch_hartigan_nb_certified(
                 data, init.copy(), init.copy(), K, np.random.default_rng(9), p, 2000)
             if z1:
@@ -330,8 +327,7 @@ def test_certificate_failure_resume():
     rng = np.random.default_rng(17)
     data, init, K = _blobs(rng, 4, 8, 80, 3.0)
     a0, c0, n0, z0 = mini_batch_hartigan_nb(
-        data, init.copy(), init.copy(), K, np.random.default_rng(1004), 0.5, 800,
-        tolerance_fraction=0.0)
+        data, init.copy(), init.copy(), K, np.random.default_rng(1004), 0.5, 800)
     a1, c1, cert, n1, z1 = mini_batch_hartigan_nb_certified(
         data, init.copy(), init.copy(), K, np.random.default_rng(1004), 0.5, 800)
     assert not z0 and not z1
@@ -362,7 +358,7 @@ def test_tie_break_exactness():
                   dtype=np.float64)
     i3 = np.array([[1, 1], [3, 3], [2, 1]], dtype=np.float64)
     m0 = mini_batch_hartigan_nb(d3, i3.copy(), i3.copy(), 3, np.random.default_rng(4117),
-                                0.3, 500, tolerance_fraction=0.0)
+                                0.3, 500)
     m1 = mini_batch_hartigan_nb_certified(d3, i3.copy(), i3.copy(), 3,
                                           np.random.default_rng(4117), 0.3, 500,
                                           certify=False)
@@ -387,7 +383,7 @@ def test_tie_break_exactness():
 def test_jax_certified():
     # JAX certified wrapper (runs on CPU jax locally): certified=True implies a true
     # fixed point per the independent checker; deterministic; never stops before the
-    # tolerance-0 heuristic run (same key => same pass stream, checks consume no rng)
+    # zero-move heuristic run (same key => same pass stream, checks consume no rng)
     import jax
     import jax.numpy as jnp
     from jax_minibatch_hartigan import (
@@ -400,7 +396,7 @@ def test_jax_certified():
         for p in (0.5, 0.9, 1.0):
             key = jax.random.PRNGKey(reg["seed"])
             c0, l0, _, n0 = run_minibatch_hartigan_kmeans(
-                dj, ij, key, p, 2000, tolerance_fraction=0.0)
+                dj, ij, key, p, 2000)
             c1, l1, _, n1, cert = run_minibatch_hartigan_kmeans_certified(
                 dj, ij, key, p, 2000)
             assert int(n1) >= int(n0), f"certified stopped early: {reg} p={p}"

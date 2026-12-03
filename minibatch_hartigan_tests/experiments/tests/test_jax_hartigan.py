@@ -175,45 +175,10 @@ def test_minibatch_certified_gpu():
         assert np.array_equal(np.argmin(w, axis=1), lab), f"p={p}: not a fixed point"
 
 
-# ------------------------- LOCAL: tolerance convergence rule -------------------------
-
-def test_default_tolerance_semantics():
-    # Explicit tolerance_fraction=0.01 must be bit-identical to omitting it; and for small n
-    # where floor(0.01 * n) == 0, the default must equal the classic zero-move rule.
-    rng = np.random.default_rng(11)
-    data, init, K = _blobs(rng)                    # n = 240 -> tolerance = 2
-    dj, ij = jnp.asarray(data), jnp.asarray(init)
-    key = jax.random.PRNGKey(3)
-    a = gpu_mb(dj, ij, key, 0.5, 10000)
-    b = gpu_mb(dj, ij, key, 0.5, 10000, tolerance_fraction=0.01)
-    assert np.array_equal(np.asarray(a[1]), np.asarray(b[1])) and int(a[3]) == int(b[3])
-
-    small, sinit, _ = _blobs(rng, per=20)          # n = 80 -> floor(0.8) = 0
-    sj, sij = jnp.asarray(small), jnp.asarray(sinit)
-    c = gpu_mb(sj, sij, key, 0.5, 10000)
-    d = gpu_mb(sj, sij, key, 0.5, 10000, tolerance_fraction=0.0)
-    assert np.array_equal(np.asarray(c[1]), np.asarray(d[1])) and int(c[3]) == int(d[3])
-
-
-def test_tolerance_reduces_iterations():
-    # Same data/init/key: counter(frac=0.01) <= counter(frac=0.0) always (same key => same
-    # subsets => identical passes until the tolerant run stops first), strictly less somewhere.
-    rng = np.random.default_rng(12)
-    data, init, K = _blobs(rng, per=100, spread=3.0)   # overlapping -> boundary churn
-    dj, ij = jnp.asarray(data), jnp.asarray(init)
-    strictly_less = False
-    for p in PROPORTIONS:
-        for s in range(3):
-            key = jax.random.PRNGKey(s)
-            c0 = int(gpu_mb(dj, ij, key, p, 10000, tolerance_fraction=0.0)[3])
-            c1 = int(gpu_mb(dj, ij, key, p, 10000)[3])
-            assert c1 <= c0            # relaxing the rule can never ADD iterations
-            strictly_less |= c1 < c0
-    assert strictly_less
-
+# ------------------------- LOCAL: quality and numpy/numba parity -------------------------
 
 def test_quality_vs_streamed():
-    # Mini-batch (default 1% tolerance) must not be more than 5% WORSE than streamed
+    # Mini-batch (zero-move stop) must not be more than 5% WORSE than streamed
     # Hartigan on the same data/init. One-sided: lower loss than streamed also passes.
     # Best-of-3 keys per proportion to damp restart luck (matches n_init usage).
     from streamed_hartigan import run_hartigan_kmeans as streamed_nb
@@ -230,17 +195,14 @@ def test_quality_vs_streamed():
             f"p={p}: mini-batch loss {loss_mb:.1f} is >5% above streamed {loss_streamed:.1f}")
 
 
-def test_numpy_numba_tolerance_parity():
+def test_numpy_numba_parity():
     # numpy and numba drivers share the same rng sampling path -> identical results.
     from mini_batch import mini_batch_hartigan, mini_batch_hartigan_nb
     rng = np.random.default_rng(14)
     data, init, K = _blobs(rng, per=60)
-    for frac in (0.0, 0.01):
-        a = mini_batch_hartigan(data, init, init.copy(), K,
-                                np.random.default_rng(5), 0.5, 10000, tolerance_fraction=frac)
-        b = mini_batch_hartigan_nb(data, init, init.copy(), K,
-                                   np.random.default_rng(5), 0.5, 10000, tolerance_fraction=frac)
-        assert np.array_equal(a[0], b[0]) and a[2] == b[2]
+    a = mini_batch_hartigan(data, init, init.copy(), K, np.random.default_rng(5), 0.5, 10000)
+    b = mini_batch_hartigan_nb(data, init, init.copy(), K, np.random.default_rng(5), 0.5, 10000)
+    assert np.array_equal(a[0], b[0]) and a[2] == b[2]
 
 
 # ------------------------------ LOCAL: Lloyd (control) ------------------------------
@@ -412,8 +374,7 @@ def test_matmul_precision_not_tf32():
 LOCAL_TESTS = [test_patience_formula, test_stop_condition_logic,
                test_patience_engaged_lower_bounds_counter, test_minibatch_converges_and_valid,
                test_determinism, test_parity_with_numba_reference, test_float32_default,
-               test_default_tolerance_semantics, test_tolerance_reduces_iterations,
-               test_quality_vs_streamed, test_numpy_numba_tolerance_parity,
+               test_quality_vs_streamed, test_numpy_numba_parity,
                test_lloyd_stop_condition_logic, test_lloyd_converges_and_valid,
                test_lloyd_determinism, test_lloyd_float32_default, test_lloyd_reaches_fixed_point,
                test_lloyd_loss_monotone_non_increasing, test_lloyd_recovers_wellseparated_clusters,

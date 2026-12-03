@@ -127,7 +127,7 @@ import jax.numpy as jnp, numpy as np
 import bestof_init_benchmark as B
 from init_schemes import select_init_centroids
 from jax_minibatch_hartigan import (
-    run_minibatch_hartigan_kmeans as TOL, run_minibatch_hartigan_kmeans_certified as CERT)
+    run_minibatch_hartigan_kmeans as HEUR, run_minibatch_hartigan_kmeans_certified as CERT)
 
 def dig(a, integral=False):
     """Byte digest. `integral=True` normalises to int64 FIRST: enabling x64 widens JAX's index
@@ -154,8 +154,8 @@ for (d, n, K, ds, prop) in [(100, 134, 4, 0, 0.25), (1000, 565, 16, 7, 0.5)]:
     # whether or not x64 happens to be enabled in the process running it.
     d32 = jnp.asarray(data_np, dtype=jnp.float32)
     i32 = jnp.asarray(i_np, dtype=jnp.float32)
-    c, l, loss, cnt = TOL(d32, i32, key, prop, 3000, 0.01)
-    out["tol_%d_%d_%d" % (d, n, K)] = [dig(l, True), int(cnt), dig(c)]
+    c, l, loss, cnt = HEUR(d32, i32, key, prop, 3000)
+    out["heur_%d_%d_%d" % (d, n, K)] = [dig(l, True), int(cnt), dig(c)]
     c, l, loss, cnt, cert = CERT(d32, i32, key, prop, 3000)
     out["cert_%d_%d_%d" % (d, n, K)] = [dig(l, True), int(cnt), bool(cert)]
 print(json.dumps({"x64": bool(jax.config.read("jax_enable_x64")), "runs": out}))
@@ -175,7 +175,7 @@ from jax_minibatch_hartigan import (
     _minibatch_hartigan_step, run_minibatch_hartigan_kmeans_certified as CERT)
 from _common_functions_for_minibatch import assign_clusters, compute_centroids
 from mini_batch import mb_batch_params
-STEP = jax.jit(_minibatch_hartigan_step, static_argnums=(2, 3))
+STEP = jax.jit(_minibatch_hartigan_step, static_argnums=(2,))
 
 def numpy_movers(data, cent, lab, K):
     """Independent float64 Hartigan fixed-point check; shares no code with the JAX kernel."""
@@ -200,14 +200,14 @@ for (d, n, K, ds, prop) in [(100, 5000, 8, 47, 0.9), (100, 5000, 16, 75, 0.75),
     data_np, _ = B.generate_dataset(n, d, K, B.dataset_seed(d, n, K, ds))
     i_np = select_init_centroids("random_centroid", data_np, K, B.init_seed(d, n, K, ds, 0))
     key = jax.random.PRNGKey(B.mb_seed(d, n, K, ds, 0, pi) % (2**31 - 1))
-    bs, _pat = mb_batch_params(n, K, prop); tol = math.floor(0.01 * n)
+    bs, _pat = mb_batch_params(n, K, prop)
     d64 = jnp.asarray(data_np); d32 = jnp.asarray(data_np, jnp.float32)
     c64 = carry(d64, jnp.asarray(i_np), key)
     c32 = carry(d32, jnp.asarray(i_np, jnp.float32), key)
     fd = -1
     for t in range(60):
-        c64 = STEP(c64, d64, bs, tol)
-        c32 = STEP(c32, d32, bs, tol)
+        c64 = STEP(c64, d64, bs)
+        c32 = STEP(c32, d32, bs)
         if fd < 0 and not np.array_equal(np.asarray(c64[1]), np.asarray(c32[1])):
             fd = t + 1; differ = True
     divs.append("d=%d N=%d K=%d p=%.2f -> %s" % (d, n, K, prop,

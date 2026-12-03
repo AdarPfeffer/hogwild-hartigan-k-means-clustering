@@ -1,5 +1,3 @@
-import math
-
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -111,7 +109,7 @@ def _hartigan_kmeans_step(
         carry.labels, carry.cluster_sizes, carry.centers, data
     )
     # loss is NOT read by the stop condition; carry it unchanged and compute it once after
-    # the loop (see run_hartigan_kmeans) instead of doing an O(n*d) reduction every pass.
+    # the loop (see run_hartigan_kmeans_exact) instead of doing an O(n*d) reduction every pass.
     return _HartiganCarry(
         centers=centers,
         cluster_sizes=cluster_sizes,
@@ -126,31 +124,25 @@ def _hartigan_kmeans_step(
 def _hart_kmeans_stop_condition(
     carry: _HartiganCarry,
     max_iters: Int[Array, " "],
-    tolerance: int,
 ) -> Bool[Array, ""]:
     # Number of points that changed cluster in the last epoch. Online Hartigan visits every
     # point exactly once per epoch, so this net epoch-boundary count IS the true number of
-    # moves. Converge once at most `tolerance = floor(tolerance_fraction * n)` points moved —
-    # the same tolerance rule the mini-batch driver uses (tolerance = 0 recovers the classic
-    # zero-move fixed point).
+    # moves. Converge only when an epoch moves no point (the classic fixed point).
     moved = jnp.sum(carry.labels != carry.old_labels)
-    cond1 = moved > tolerance                          # keep going while > tolerance points moved
+    cond1 = moved > 0                                  # keep going while any point moved
     cond2 = jnp.greater_equal(max_iters, carry.counter)
 
     return cond1 & cond2
 
 
-def _run_streamed_hartigan(data, init_centers, max_iters, tolerance):
-    """Shared streamed (online) Hartigan driver. `tolerance` is a STATIC int: the run stops
-    once an epoch moves at most `tolerance` points (0 = an exact fixed point). Both public
-    entry points funnel through here, so they share identical init / step / loss code and
-    differ ONLY in the convergence tolerance."""
+def _run_streamed_hartigan(data, init_centers, max_iters):
+    """Shared streamed (online) Hartigan driver: the run stops once an epoch moves no point
+    (an exact fixed point) or the budget runs out."""
     init_labels = assign_clusters(init_centers, data)
     cluster_sizes = jnp.bincount(init_labels, length=init_centers.shape[0])
     init_centers = compute_centers(data, init_labels, init_centers.shape[0])
 
-    # old_labels = init_labels - 1 so all n points "moved" -> the first epoch always runs,
-    # regardless of tolerance.
+    # old_labels = init_labels - 1 so all n points "moved" -> the first epoch always runs.
     carry = _HartiganCarry(
         centers=init_centers,
         cluster_sizes=cluster_sizes,
@@ -160,8 +152,7 @@ def _run_streamed_hartigan(data, init_centers, max_iters, tolerance):
         counter=jnp.asarray(0),
     )
     carry = jax.lax.while_loop(
-        cond_fun=lambda x: _hart_kmeans_stop_condition(
-            x, max_iters=max_iters, tolerance=tolerance),
+        cond_fun=lambda x: _hart_kmeans_stop_condition(x, max_iters=max_iters),
         body_fun=lambda c: _hartigan_kmeans_step(c, data),
         init_val=carry,
     )
@@ -182,29 +173,8 @@ def run_hartigan_kmeans_exact(
     max_iters: Int[Array, ""] = jnp.asarray(1000),
 ) -> KMeansSolution:
     """Original online (streamed) Hartigan: converge ONLY at an exact fixed point — a full
-    epoch that moves zero points. No tolerance; the classic stopping rule."""
-    return _run_streamed_hartigan(data, init_centers, max_iters, tolerance=0)
-
-
-@eqx.filter_jit
-def run_hartigan_kmeans_tolerance(
-    data: Float[Array, "n d"],
-    init_centers: Float[Array, "K d"],
-    max_iters: Int[Array, ""] = jnp.asarray(1000),
-    tolerance_fraction: float = 0.01,
-) -> KMeansSolution:
-    """Online (streamed) Hartigan with the mini-batch-style tolerance stop: converge once an
-    epoch moves at most floor(tolerance_fraction * n) points (the same 1%-of-data rule as the
-    mini-batch driver). tolerance_fraction=0.0 is identical to run_hartigan_kmeans_exact.
-    tolerance_fraction must be a Python float (static under filter_jit)."""
-    tolerance = math.floor(tolerance_fraction * data.shape[0])
-    return _run_streamed_hartigan(data, init_centers, max_iters, tolerance)
-
-
-# Short name for the tolerance variant (default 0.01). The exact rule is
-# run_hartigan_kmeans_exact; bestof_init_benchmark's jax_online_exact uses the timing helpers
-# below with tolerance 0 instead.
-run_hartigan_kmeans = run_hartigan_kmeans_tolerance
+    epoch that moves zero points. The classic stopping rule."""
+    return _run_streamed_hartigan(data, init_centers, max_iters)
 
 
 # ---------------------------------------------------------------------------------------
@@ -269,14 +239,12 @@ def resume_streamed_hartigan(
     carry: _HartiganCarry,
     data: Float[Array, "n d"],
     max_iters: Int[Array, ""],
-    tolerance: int,
 ) -> _HartiganCarry:
-    """The epoch while_loop of _run_streamed_hartigan from a supplied carry. `tolerance` is a
-    STATIC python int (filter_jit treats it as static); `max_iters` a traced array — matching
-    the fused driver's compilation. Returns the final carry (read .counter for n_iters)."""
+    """The epoch while_loop of _run_streamed_hartigan from a supplied carry. `max_iters` is a
+    traced array — matching the fused driver's compilation. Returns the final carry (read
+    .counter for n_iters)."""
     return jax.lax.while_loop(
-        cond_fun=lambda x: _hart_kmeans_stop_condition(
-            x, max_iters=max_iters, tolerance=tolerance),
+        cond_fun=lambda x: _hart_kmeans_stop_condition(x, max_iters=max_iters),
         body_fun=lambda c: _hartigan_kmeans_step(c, data),
         init_val=carry,
     )
