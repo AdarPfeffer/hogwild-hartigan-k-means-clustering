@@ -1,0 +1,136 @@
+#!/bin/bash
+#SBATCH --job-name=bhjax-lowd
+#SBATCH --partition=gpu
+#SBATCH --constraint=gpu:rtx_5000_ada
+#SBATCH --gpus=1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=64G
+#SBATCH --time=12:00:00
+#SBATCH --output=bhjax-lowd-%A_%a.out
+
+# LOW-DIMENSIONAL Batch-Hartigan failure-mode sweep, on the JAX/GPU float64 implementation.
+# Study 1.1 was pure numpy; this puts the low-d grid on the SAME implementation as the high-d
+# study (1.2) so the two halves of the finding stop differing in implementation, and makes low-d
+# REPRODUCIBLE, which 1.1 was not.
+#
+# Grid: K[2..15] x dim{2..15} x SNR{(1,10),(4,7),(7,4),(10,1)} x cluster_size(19)
+#     = 14 x 14 x 4 x 19 = 14,896 regimes x 1000 trials = 14.9M trials.
+#
+# WHY THE VARIANCE GRID SHRANK. Study 1.1 swept the full 10x10 (intra, inter) grid -> 372,400
+# regimes. This keeps only the 4 anti-diagonal SNR pairs the high-d study sweeps: 25x fewer
+# regimes, and nothing this experiment needs is lost. The 4 pairs are a SUBSET of 1.1's grid, so
+# every regime here has a 1:1 counterpart in `results_v2.csv` -- verified, exactly 14,896 of
+# 372,400 rows match -- and restricting to them makes low-d and high-d ONE grid differing only in
+# `dim`. The dropped pairs are redundancy TESTS.md already identified: the loop rate is invariant
+# to common spread, so the 10x10 grid sampled a 1-dimensional effect at 100 points.
+#
+# WHY THIS IS WORTH RUNNING. Two independent reasons, and neither is a formality:
+#   1. QA. Nobody has ever re-run this pipeline. `run_simulation_jax.py`'s docstring CLAIMS
+#      coordinate-keyed seeding makes sharded runs byte-identical to a single run; that claim has
+#      never been tested. A re-run also exercises everything else that could be silently wrong --
+#      a shard that skips regimes, a mislabeled CSV column, environment drift in jax, recorded
+#      results that no longer match what the code produces.
+#   2. Study 1.1's `create_rng()` drew a NONDETERMINISTIC per-trial seed
+#      (batch_hartigan.py:26, np.random.randint), so 1.1 cannot be reproduced at all. This run
+#      can be, which is worth having before the report ships.
+#
+# ---- XLA FLAGS: THIS RUNS WITH DEFAULT FLAGS. THE ORIGINAL RUN DID NOT. ----
+# `run_simulation_jax.job` exports
+#     XLA_FLAGS="--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=false"
+# and verification job 22096806 (TESTS.md 1.13) measured that this exact pair changes which GEMM
+# kernel XLA selects and flips the centroid recompute from SPLIT to SINGLE-ACCUMULATOR summation
+# (98.5% -> 0.0% of small-term mass surviving). That is not cosmetic: measured on a live cycle
+# state, XLA's split GEMM lands at mean 1.13 ulp of centroid error where sequential/BLAS
+# accumulation lands at 4.84, and at float32 these flags DOUBLED the f32-vs-f64 divergence rate
+# (2/36 -> 4/36). A few ulp in a centroid flips the next argmin whenever two transfer costs are
+# closer than that, one flipped assignment changes the trajectory, and batch-Hartigan is a system
+# run specifically until it cycles or empties a cluster -- i.e. built to amplify exactly this.
+#
+# THEREFORE THIS RUNS WITH DEFAULT FLAGS FIRST. If the default-flag run agrees with study 1.1's
+# rates, the finding is confirmed AND shown independent of the accumulation scheme -- strictly
+# more than a flag-matched repeat could establish, which is why default-first dominates. Default
+# flags are also what anyone reproducing this work gets, so these are the numbers for the report.
+# If it disagrees, run the flag-matched arm to separate "the flags changed it" from "there is a
+# bug or hidden nondeterminism":
+#
+#     sbatch --export=ALL,BH_XLA=orig batch_hartigan_tests/experiments/jobs/run_simulation_lowd_jax.job
+#
+# WALL TIME: 12 h, up from 8. Job 24818400 ran ~7.8 s/regime before its compilation cache went
+# bad, i.e. ~8.1 h for one of four shards (3,724 regimes) -- over the old limit on its own. The
+# 11.3 s/regime it drifted to was cache thrash and should not recur. Note there is NO resume in
+# run_simulation_jax.py (open(csv_path, "w"), line 185), so a timeout loses the whole shard.
+#
+#   single Ada :  sbatch batch_hartigan_tests/experiments/jobs/run_simulation_lowd_jax.job
+#   4 Adas     :  sbatch --array=0-3 batch_hartigan_tests/experiments/jobs/run_simulation_lowd_jax.job
+#   then merge :  see the explicit command printed at the end of this job -- do NOT run
+#                 `merge_jax_shards.py` with no arguments: it globs results_jax_shard*.csv and
+#                 writes results_jax.csv, i.e. it would miss these files and could clobber the
+#                 ORIGINAL high-d results.
+set -e
+set -o pipefail
+REPO="${REPO:-$HOME/kmeans-paper-repo}"
+EXP="$REPO/batch_hartigan_tests/experiments"
+cd "$EXP"
+
+echo "JOB=${SLURM_ARRAY_JOB_ID:-$SLURM_JOB_ID} TASK=${SLURM_ARRAY_TASK_ID:-0}"
+echo "NODE=$(hostname)"; lscpu | grep -m1 "Model name" || true
+nvidia-smi --query-gpu=name,memory.total,compute_cap,driver_version --format=csv || true
+
+module load miniconda
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate kmeans-jax-gpu
+
+export KMEANS_REQUIRE_GPU=1                      # a missing GPU / no-x64 is a RED job
+export XLA_PYTHON_CLIENT_MEM_FRACTION=0.7
+export JAX_ENABLE_X64=1
+export JAX_COMPILATION_CACHE_DIR="$HOME/.jax_cache"
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2 VECLIB_MAXIMUM_THREADS=2
+
+BH_XLA="${BH_XLA:-default}"
+if [ "$BH_XLA" = "default" ]; then
+    unset XLA_FLAGS
+    TAG="xladefault"
+    echo "XLA_FLAGS: UNSET (default kernels; centroid GEMM is SPLIT) -- PRIMARY run"
+else
+    export XLA_FLAGS="--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=false"
+    TAG="xlaorig"
+    echo "XLA_FLAGS: $XLA_FLAGS  (SINGLE-ACCUMULATOR) -- flag-matched FOLLOW-UP arm"
+fi
+
+python -c "
+import jax, jax.numpy as jnp, os
+assert jax.default_backend()=='gpu', jax.default_backend()
+assert jax.config.read('jax_enable_x64'), 'x64 did not take'
+assert jnp.asarray([1.0]).dtype == jnp.float64
+print('jax', jax.__version__, jax.devices())
+print('XLA_FLAGS =', repr(os.environ.get('XLA_FLAGS', '')))"
+
+N="${NUM_SHARDS:-${SLURM_ARRAY_TASK_COUNT:-1}}"
+KSH="${SLURM_ARRAY_TASK_ID:-0}"
+
+# 1) equivalence GATE (fail-loud): numpy <-> JAX float64 parity on THIS node under THESE flags.
+python audit_jax_vs_numpy.py
+
+# 2) the low-d sweep for this shard. --dims is the ONLY departure from the high-d invocation;
+#    K, cluster_size, SNR pairs, trials and max_iter are harness defaults, unchanged.
+python run_simulation_jax.py --shard "$KSH" --num-shards "$N" \
+       --dims 2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
+       --csv "$EXP/results_lowd_jax_${TAG}_shard${KSH}.csv"
+
+echo
+echo "DONE shard $KSH/$N — low-d, JAX float64, XLA_FLAGS=$BH_XLA"
+echo
+echo "MERGE (explicit paths -- merge_jax_shards.py with no args globs the WRONG files):"
+echo "  cd batch_hartigan_tests/experiments && python merge_jax_shards.py ../results/data/results_lowd_jax_${TAG}.csv results_lowd_jax_${TAG}_shard*.csv"
+echo
+echo "TWO THINGS TO CHECK, and they are different checks:"
+echo " (a) DETERMINISM, never yet tested. Re-submit this exact job to a second output path and"
+echo "     diff the CSVs. Byte-identical is the pass condition. Anything else means the"
+echo "     coordinate-keyed seeding claim in run_simulation_jax.py's docstring is wrong, or"
+echo "     something in the pipeline is nondeterministic -- either way, stop and find it."
+echo " (b) AGREEMENT WITH STUDY 1.1 at the 4 SNR pairs. 14,896 regimes join 1:1 on"
+echo "     (amount_of_clusters, dim, intracluster_variance, intercluster_variance, cluster_size)."
+echo "     STATISTICAL, not bit-level: 1.1's per-trial seeds were nondeterministic, so per-trial"
+echo "     agreement is impossible by construction. Compare zero_count / loop_count /"
+echo "     max_iter_count RATES per regime."
+echo "     !!! DO NOT MERGE INTO results_v2.csv — different implementation AND different seeding."

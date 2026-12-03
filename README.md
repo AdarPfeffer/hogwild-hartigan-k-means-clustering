@@ -18,10 +18,11 @@ tabulates it, and the Slurm job that produced it is in the matching `experiments
 batch_hartigan_tests/
   experiments/            batch_hartigan.py, run_simulation.py, run_base_v2.ipynb      (low d, NumPy)
                           batch_hartigan_jax.py, run_simulation_jax.py, merge_jax_shards.py,
-                          audit_jax_vs_numpy.py                                          (high d, JAX)
-    jobs/                 run_simulation_jax.job
+                          audit_jax_vs_numpy.py                                  (high and low d, JAX)
+    jobs/                 run_simulation_jax.job (high d), run_simulation_lowd_jax.job (low d)
   results/
-    data/                 results_v2.csv.gz (low d), results_jax.csv.gz (high d)
+    data/                 results_jax.csv.gz (high d), results_lowd_jax_xladefault.csv.gz (low d),
+                          results_v2.csv.gz (low d, NumPy)
     figures/              main_{zero,loop}_rate.png, failure_{zero,loop}_rate_jax.png
     main_failure_plots.ipynb, make_failure_plots_jax.py
 
@@ -73,6 +74,7 @@ minibatch_hartigan_tests/
 | File | Rows | Contents | Job → hardware |
 |---|---|---|---|
 | `batch_hartigan_tests/results/data/results_v2.csv.gz` | 372,400 | one row per regime (K × d × σ² × b × τ² = 14 × 14 × 10 × 19 × 10), 1,000 datasets each | `batch_hartigan_tests/experiments/run_simulation.py` (no Slurm job; launched from `run_base_v2.ipynb`) |
+| `batch_hartigan_tests/results/data/results_lowd_jax_xladefault.csv.gz` | 14,896 | one row per regime (14 K × 14 d × 4 (σ², τ²) × 19 b), 1,000 datasets each: the JAX re-run of `results_v2` at 4 of its 100 (σ², τ²) pairs, matching it there to within sampling noise; the low-d figures use it | `run_simulation_lowd_jax.job` (4 shards, concatenated) |
 | `batch_hartigan_tests/results/data/results_jax.csv.gz` | 5,320 | one row per regime (14 K × 5 d × 4 (σ², τ²) × 19 b), 1,000 datasets each | `run_simulation_jax.job` (4 shards, merged with `merge_jax_shards.py`) |
 | `.../random_centroid/bestof_cpu_full.csv.gz` | 104,400 | `numba_online_ls`, `fortran_ls`, `fortran_nols` (13,500 each), `numba_mb_cert` (63,900) | Numba rows: `run_bestof_cpu.job`, `run_bestof_cpu_finish.job`, `run_bestof_cpu_recpu.job` and `run_bestof_cpu_retime.job`; Fortran rows: `run_bestof_fortran_optra.job` (merged, the later job's rows first) → AMD EPYC 9655 |
 | `.../random_centroid/bestof_jaxtime_rc_29208159.csv.gz` | 50,400 | `jax_mb_cert`, float64, grid batch fractions | `run_bestof_jaxtime_h200.job` task 0 → NVIDIA H200 |
@@ -83,8 +85,8 @@ minibatch_hartigan_tests/
 | `.../random_partition/bestof_online_jax_rp_f64.csv.gz` | 13,500 | `jax_online_exact`, float64 | `run_bestof_online_h200.job` task 1, with `run_bestof_online_h200_fill.job` (merged) → NVIDIA H200 |
 | `.../random_partition/bestof_rpart_lloyd_34835661.csv.gz` | 13,500 | `jax_lloyd`, float64 | `run_bestof_lloyd_h200.job` task 1 → NVIDIA H200 |
 
-Every shipped `.csv.gz` decompresses to exactly the file the analysis was run on. The four files
-`bestof_jaxtime_*` and `bestof_*lloyd_*` are the job's part files concatenated under one header,
+Every shipped `.csv.gz` decompresses to exactly the file the analysis was run on. The five files
+`bestof_jaxtime_*`, `bestof_*lloyd_*` and `results_lowd_jax_xladefault` are the jobs' part files concatenated under one header,
 so their rows are byte-for-byte what the jobs wrote; `bestof_cpu_full` and `bestof_online_jax_*`
 were merged with `merge_bestof_csv.py` and `results_jax` with `merge_jax_shards.py` (all through
 pandas; in `bestof_cpu_full` a proportion of `-1` reads `-1.0`). Each Hogwild Hartigan row is one dataset at one batch
@@ -114,7 +116,7 @@ These overwrite the shipped figures and tables in place. With the package versio
 
 ## Re-running the experiments
 
-All Hogwild, Lloyd and high-dimensional Simultaneous Hartigan data were produced on a Slurm cluster.
+All Hogwild, Lloyd and JAX Simultaneous Hartigan data were produced on a Slurm cluster.
 The jobs in `*/experiments/jobs/` are submitted from the repository root
 (`sbatch minibatch_hartigan_tests/experiments/jobs/<job>.job`). They assume the repository is at
 `$HOME/kmeans-paper-repo` (override with `REPO=...`), a conda environment named
@@ -126,6 +128,13 @@ jaxtyping 0.3.11, numba 0.60.0 and numpy 2.0.2 (Python 3.11); `jax_online_exact`
 `.csv` parts, and `--resume` only looks at those parts, never at the shipped `.csv.gz` files.
 `run_simulation_jax.job` writes its shard CSVs into `batch_hartigan_tests/experiments/`; the merge
 command in its header writes `batch_hartigan_tests/results/data/results_jax.csv`.
+`run_simulation_lowd_jax.job` (submitted with `--array=0-3`) writes `results_lowd_jax_xladefault_shard{0..3}.csv`
+into `batch_hartigan_tests/experiments/` as well. The shipped `results_lowd_jax_xladefault.csv.gz` is those
+four files concatenated under one header; from `batch_hartigan_tests/experiments/`:
+
+```bash
+{ cat results_lowd_jax_xladefault_shard0.csv; tail -q -n +2 results_lowd_jax_xladefault_shard{1,2,3}.csv; } > ../results/data/results_lowd_jax_xladefault.csv
+```
 
 Local checks (CPU only, minutes):
 
@@ -139,7 +148,7 @@ KMEANS_SMOKE=1 python minibatch_hartigan_tests/experiments/bestof_init_benchmark
     --backend-group cpu --impls numba_online_ls,numba_mb_cert --csv smoke.csv
 ```
 
-`run_base_v2.ipynb` runs the low-dimensional study's unit tests, a smoke sweep, and (behind a flag)
+`run_base_v2.ipynb` runs the NumPy low-dimensional study's unit tests, a smoke sweep, and (behind a flag)
 the full sweep.
 
 **Determinism.**
@@ -148,8 +157,9 @@ the full sweep.
 * JAX: the shipped rows come from a JAX version in which `jax_threefry_partitionable` defaults to
   `True`. On older JAX (e.g. 0.4.30) set `JAX_THREEFRY_PARTITIONABLE=1` to get the same random
   stream. With it, re-running regimes of the high-dimensional Simultaneous Hartigan sweep on CPU
-  reproduces their `results_jax.csv` rows exactly.
-* The low-dimensional Simultaneous Hartigan sweep draws its per-trial seeds from NumPy's unseeded
+  reproduces their `results_jax.csv` rows exactly. Re-running regimes of the low-dimensional JAX sweep
+  on CPU reproduces their `results_lowd_jax_xladefault.csv` rows exactly.
+* The NumPy low-dimensional Simultaneous Hartigan sweep (`results_v2`) draws its per-trial seeds from NumPy's unseeded
   global generator, so a re-run reproduces the grid and the rates up to Monte-Carlo noise, not
   the exact counts.
 
