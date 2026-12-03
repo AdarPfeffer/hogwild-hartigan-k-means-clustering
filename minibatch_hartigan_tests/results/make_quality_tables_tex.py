@@ -13,10 +13,14 @@ Preamble the output needs: \\usepackage{booktabs,float}.
 
 DATA. All float64, all paired on (d, n, K, dataset_id): the same datasets and the same 50
 starting partitions per dataset for every algorithm, so every comparison is per dataset.
-Three algorithms: `numba_online_ls` (Online Hartigan, CPU), `jax_mb_cert` (certified
-Hogwild Hartigan, JAX on GPU) at batch fraction p = 0.75, and `jax_lloyd` (Lloyd's
-algorithm, JAX). Random-centroid tables read data/random_centroid/, the random-partition
-table reads data/random_partition/.
+Three algorithms: Online Hartigan, `jax_mb_cert` (certified Hogwild Hartigan, JAX on GPU) at
+batch fraction p = 0.25, and `jax_lloyd` (Lloyd's algorithm, JAX). Online is `fortran_ls`
+(CPU Fortran, the baseline of every speedup) in the random-centroid tables, and
+`numba_online_ls` (CPU numba) in the random-partition table: the Fortran code starts from
+centroids, not from a given partition, so it has no random-partition runs. The two make
+different decisions (Fortran adds quick-transfer sweeps), so they are not interchangeable.
+Random-centroid tables read data/random_centroid/, the random-partition table reads
+data/random_partition/.
 
   mean_of_50          per dataset, the NMI averaged over all 50 starting partitions
   bestof50            per dataset, the NMI of the starting partition with the smallest SSE
@@ -44,7 +48,7 @@ KEY = ["init_scheme", "impl", "d", "N", "K", "proportion", "dataset_id"]
 
 # ---- the regimes the tables show --------------------------------------------------------------
 NS_TABLE = [565, 2378, 10000]      # three sizes spanning the grid, for legibility
-P_TABLE = 0.75                     # Hogwild fraction for the algorithm-comparison tables
+P_TABLE = 0.25                     # Hogwild fraction for the algorithm-comparison tables
 GRID_PROPS = [0.25, 0.5, 0.75, 0.9]
 KEYD = ["d", "N", "K", "dataset_id"]
 IDX3 = ["d", "N", "K"]
@@ -63,11 +67,11 @@ CAPTIONS = {
     "quality_mean_of_50": (
         "Mean NMI of 5000 trials per regime for selected regimes. Each mean value is given within "
         "one standard deviation of the mean NMI for each dataset in the regime. Last column shows "
-        "the mean difference of the mean NMI of the 100 datasets run per regime, within on "
+        "the mean difference of the mean NMI of the 100 datasets run per regime, within one "
         "standard deviation of the differences. We report Hogwild's statistics only at "
-        "$p = 0.75$, but there is no measurable or consistent difference between proportions. "
+        "$p = %g$, but there is no measurable or consistent difference between proportions. "
         "Online and Hogwild experience little disagreement, with the mean difference never "
-        "exceeding 0.01"),
+        "exceeding 0.01") % P_TABLE,
     "quality_bestof50": (
         "Average of the NMIs yielded by the best starting partition for each dataset in a regime. "
         "The best starting partition is the starting partition which yields the smallest SSE upon "
@@ -88,8 +92,9 @@ CAPTIONS = {
         "is the mean NMI of all 5000 trials per regime plus-or-minus one standard deviation in "
         "the datasets' mean NMIs. The final column is the mean difference of mean NMIs per "
         "dataset between Hogwild and Online, within one standard deviation. All "
-        "implementations ran on the same grid of starting partitions. Hogwild continues to "
-        "perform at the same level as Online, with differences rarely exceeding 0.01 NMI."),
+        "implementations ran on the same grid of starting partitions. Hogwild performs at least "
+        "as well as Online in every regime, to within 0.0006 NMI, and better by more than 0.01 "
+        "NMI in 9 of the 27 regimes, all with $d \\geq 1000$ and $n \\geq 2378$."),
 }
 
 
@@ -175,11 +180,12 @@ def latex_table(m, sd, cols, fmts, caption, label):
 
 
 # ---- the four tables --------------------------------------------------------------------------
-def comparison_table(Q, col, name):
-    """Online vs Hogwild (p = 0.75) vs Lloyd, plus the paired Hogwild - Online difference."""
+def comparison_table(Q, col, name, online_impl="fortran_ls"):
+    """Online vs Hogwild (p = P_TABLE) vs Lloyd, plus the paired Hogwild - Online difference.
+    Online is CPU Fortran unless `online_impl` says otherwise (random partition: numba)."""
     DS, KS = sorted(Q.d.unique()), sorted(Q.K.unique())
     full_idx = pd.MultiIndex.from_product([DS, NS_TABLE, KS], names=IDX3)
-    ser = {ALG_ON: percell(Q, "numba_online_ls", None, col),
+    ser = {ALG_ON: percell(Q, online_impl, None, col),
            ALG_MB: percell(Q, "jax_mb_cert_f64", P_TABLE, col),
            ALG_LL: percell(Q, "jax_lloyd", None, col)}
     ser[DIFF] = (ser[ALG_MB] - ser[ALG_ON]).dropna()          # PAIRED, per dataset
@@ -204,7 +210,7 @@ def check(m1, m2, mp, mrp):
     """Recompute the numbers the paper's text quotes about these tables."""
     d1 = m1[DIFF]
     print(f"  mean_of_50     Hogwild - Online: {d1.min():+.4f} to {d1.max():+.4f}; "
-          f"largest |mean difference| {d1.abs().max():.4f} (text: 0.0073)")
+          f"largest |mean difference| {d1.abs().max():.4f} (text: 0.0042)")
     ll1 = (m1[ALG_LL] - m1[ALG_ON])
     print(f"                 Lloyd below Online in {int((ll1 < 0).sum())}/{len(ll1)} regimes")
     d2 = m2[DIFF]
@@ -218,7 +224,7 @@ def check(m1, m2, mp, mrp):
           f"|difference| < 0.01 in {int((drp.abs() < 0.01).sum())}/{len(drp)} regimes")
     print(f"                 lowest Lloyd mean NMI {mrp.loc[i, ALG_LL]:.4f} at (d, n, K) = "
           f"{tuple(int(x) for x in i)}, "
-          f"where Hogwild scored {mrp.loc[i, ALG_MB]:.4f} (text: 0.0829 / 0.9714)")
+          f"where Hogwild scored {mrp.loc[i, ALG_MB]:.4f} (text: 0.0829 / 0.9799)")
 
 
 def main():
@@ -244,7 +250,8 @@ def main():
     t1, m1 = comparison_table(Q, "nmi_mean", "quality_mean_of_50")
     t2, m2 = comparison_table(Q, "nmi_at_min_sse", "quality_bestof50")
     t3, mp = by_batch_fraction_table(Q)
-    t4, mrp = comparison_table(QRP, "nmi_mean", "quality_mean_of_50_rp")
+    t4, mrp = comparison_table(QRP, "nmi_mean", "quality_mean_of_50_rp",
+                               online_impl="numba_online_ls")
     if args.check:
         print("\nnumbers quoted in the paper, recomputed:")
         check(m1, m2, mp, mrp)
