@@ -1,0 +1,94 @@
+#!/bin/bash
+#SBATCH --job-name=bestof-online-fill
+#SBATCH --partition=gpu_h200
+#SBATCH --nodes=1
+#SBATCH --gpus=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=2
+#SBATCH --mem=32G
+#SBATCH --time=01:00:00
+#SBATCH --no-requeue
+#SBATCH --output=bestof-online-fill-%j.out
+
+# FILLS jax_online_exact ROWS of run_bestof_online_h200.job for four cells:
+#   random_centroid  d=10000 N=3838 K=16  dataset 75
+#   random_partition d=10000 N=6500 K=16  datasets 66, 68, 77
+# The shipped tables bestof_online_jax_{rc,rp}_f64.csv.gz take these rows from this job.
+#
+# This job computes those rows with the original job's settings (H200, float64, --grid-only
+# --no-epoch2, KMEANS_CERT_MAX_ITERS=1000, the same environment; 1 GPU and the 2 CPUs each original shard
+# had). --resume points ONLY at the original job's archived run folders
+# (hogwild_hartigan_tests/results/logs/online_h200_{rc,rp}_<job>/), so the job computes whatever these
+# (d, N, K) slices lack there -- never at the live part files in results/data/<scheme>/, which may hold
+# those rows (the job would then do nothing).
+# Expected ~15-20 min. Output: hogwild_hartigan_tests/results/logs/online_h200_fill_<jobid>/ -- one CSV
+# per scheme, plus logs.
+#
+# BEFORE SUBMITTING: hogwild_hartigan_tests/results/logs/online_h200_{rc,rp}_<job>/ must hold the
+# archived part files of run_bestof_online_h200.job. Submit from the repository root:
+#   sbatch hogwild_hartigan_tests/experiments/jobs/run_bestof_online_h200_fill.job
+# The .out shows how many cells remain before each run, then the rows written, then a comparison with
+# numba_online_ls on the same cells (the shipped CPU tables): jax_online_exact should match it.
+set -e
+set -o pipefail
+REPO="${REPO:-$HOME/kmeans-paper-repo}"          # ---- EDIT if the repository lives elsewhere ----
+MB="$REPO/hogwild_hartigan_tests"; EXP="$MB/experiments"; DATA="$MB/results/data"
+LOGS="$MB/results/logs"
+cd "$REPO"
+JOB="$SLURM_JOB_ID"
+RUN_DIR="$LOGS/online_h200_fill_${JOB}"; mkdir -p "$RUN_DIR"
+echo "JOB=$JOB NODE=$(hostname)"
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv || true
+
+module load miniconda
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate kmeans-jax-gpu
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+       VECLIB_MAXIMUM_THREADS=1 NUMEXPR_NUM_THREADS=1 NUMBA_NUM_THREADS=1
+export XLA_PYTHON_CLIENT_MEM_FRACTION=0.7
+export JAX_ENABLE_X64=1
+export KMEANS_CERT_MAX_ITERS=1000          # as in the original job; online rows carry MAX_ITERS
+export JAX_COMPILATION_CACHE_DIR="$HOME/.jax_cache"
+unset XLA_FLAGS KMEANS_SMOKE
+md5sum "$EXP/bestof_init_benchmark.py" "$EXP/jax_streamed_hartigan.py" \
+       "$EXP/common_functions_for_streamed.py" "$EXP/init_schemes.py" || true
+JAX_PLATFORMS=cuda python - <<'PYEOF'
+import jax, jax.numpy as jnp
+assert jax.default_backend() == "gpu", jax.default_backend()
+assert jnp.asarray([1.0]).dtype == jnp.float64, "float64 is off"
+print("jax", jax.__version__, "| GPU and float64:", jax.devices())
+PYEOF
+
+# One scheme: the original phase-1 command, restricted to the one cell, resuming from the archives only.
+fill() {    # TAG SCHEME N
+    local TAG="$1" SCHEME="$2" NV="$3"
+    echo; echo "=== $SCHEME: jax_online_exact, d=10000 N=$NV K=16, missing datasets only ==="
+    JAX_PLATFORMS=cuda python "$EXP/bestof_init_benchmark.py" \
+        --backend-group gpu --init-scheme "$SCHEME" --workers 1 \
+        --impls jax_online_exact --grid-only --no-epoch2 \
+        --dims 10000 --n-values "$NV" --k-values 16 \
+        --resume "$LOGS/online_h200_${TAG}_[0-9]*/bestof_online_jax_${TAG}_part_*.csv" \
+        --csv "$RUN_DIR/bestof_online_jax_${TAG}_part_${JOB}_fill.csv" 2>&1 | tee "$RUN_DIR/fill_${TAG}.log"
+}
+fill rc random_centroid  3838
+fill rp random_partition 6500
+
+# Report: the rows written, then quality against numba_online_ls on the same cells (never fatal).
+echo; echo "=== rows written ==="
+for TAG in rc rp; do
+    python - "$RUN_DIR/bestof_online_jax_${TAG}_part_${JOB}_fill.csv" <<'PYEOF' || true
+import csv, sys
+rows = list(csv.DictReader(open(sys.argv[1])))
+print(f"{sys.argv[1]}: {len(rows)} row(s)")
+for r in rows:
+    print(f"   {r['init_scheme']} d={r['d']} N={r['N']} K={r['K']} dataset {r['dataset_id']} | "
+          f"epochs {r['n_iters_mean']} | capped {r['capped_frac']} | nmi {r['nmi_mean']} | conv {r['conv_mean_s']} s")
+PYEOF
+done
+python "$EXP/compare_bestof_rows.py" --new "$RUN_DIR/bestof_online_jax_rc_part_${JOB}_fill.csv" \
+    --ref "$DATA/random_centroid/bestof_cpu_full.csv.gz" --pair jax_online_exact:numba_online_ls \
+    --cols nmi_mean,nmi_at_min_sse,sse_min,n_iters_mean || true
+python "$EXP/compare_bestof_rows.py" --new "$RUN_DIR/bestof_online_jax_rp_part_${JOB}_fill.csv" \
+    --ref "$DATA/random_partition/bestof_rpart_cpu_26508322.csv.gz" --pair jax_online_exact:numba_online_ls \
+    --cols nmi_mean,nmi_at_min_sse,sse_min,n_iters_mean || true
+echo; echo "DONE -- rows in $RUN_DIR."

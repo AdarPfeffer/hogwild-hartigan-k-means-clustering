@@ -4,13 +4,13 @@ __pycache__/
 .DS_Store
 
 # Fortran build products (make lib / lib-fp / lib-ref)
-minibatch_hartigan_tests/experiments/fortran/*.so
-minibatch_hartigan_tests/experiments/fortran/*.o
-minibatch_hartigan_tests/experiments/fortran/fp_as136_dp.f
-minibatch_hartigan_tests/experiments/fortran/fp_as136_sp.f
-minibatch_hartigan_tests/experiments/fortran/.make_lib.lock
+hogwild_hartigan_tests/experiments/fortran/*.so
+hogwild_hartigan_tests/experiments/fortran/*.o
+hogwild_hartigan_tests/experiments/fortran/fp_as136_dp.f
+hogwild_hartigan_tests/experiments/fortran/fp_as136_sp.f
+hogwild_hartigan_tests/experiments/fortran/.make_lib.lock
 
 # Fresh experiment outputs. The shipped data are the *.csv.gz files; new runs write plain .csv.
 *.csv
 /*.out
-minibatch_hartigan_tests/results/logs/
+hogwild_hartigan_tests/results/logs/

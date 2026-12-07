@@ -1,0 +1,223 @@
+#!/bin/bash
+#SBATCH --job-name=bestof-online-h200
+#SBATCH --array=0-1%1
+#SBATCH --partition=gpu_h200
+#SBATCH --nodes=1
+#SBATCH --gpus=4
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=256G
+#SBATCH --time=24:00:00
+#SBATCH --signal=B:TERM@300
+# A requeued task keeps its job id, reads its own part files as "done" and then truncates them
+# (the driver opens --csv with "w"): never requeue automatically -- resubmit by hand instead.
+#SBATCH --no-requeue
+#SBATCH --output=bestof-online-h200-%A_%a.out
+
+# JAX ONLINE Hartigan at EXACT convergence (`jax_online_exact`), FLOAT64, H200 -- then a Lloyd
+# timing run. Array task 0 = random_centroid, task 1 = random_partition. Modelled on
+# run_bestof_jaxtime_h200.job (the jax_mb_cert timings): same partition, GPUs, CPUs, memory and
+# wall time per task, same grid, same environment, same resume layout.
+# `--array=0-1%1` runs the two tasks one after the other, so the job never holds more than 4
+# H200s. Submitting with `--array=0-1` on the command line runs them at the same time.
+#
+# PHASE 1 -- jax_online_exact. The GPU online row at TRUE convergence: a run ends only after a
+# full epoch that moves zero points (tolerance 0; the run_hartigan_kmeans_exact rule). This row is
+# the same card and the same precision as the jax_mb_cert timings, so online vs mini-batch on the
+# GPU differs in the algorithm. One run per start supplies every column (conv, singleit, n_iters,
+# quality); capped_frac records any start that ran out of the epoch budget before a zero-move
+# epoch.
+#
+# PHASE 2 -- jax_lloyd, timing run. process_dataset warms every jax* impl with _warm_jax_runner
+# before the clock, and the run is on the H200 like every other float64 GPU timing. (The shipped
+# jax_lloyd tables come from run_bestof_lloyd_h200.job.) Cost: ~1 GPU-h of Lloyd plus the same
+# ~6-13 GPU-h of host-side data generation and scoring as phase 1 (it is a separate process over
+# all 13,500 datasets), i.e. ~2-3.5 h per shard.
+#
+# GATES (before any timed row): gate_jax_online_exact.py -- float64 on an H200; no compile
+# inside a timed call for EITHER impl; random_partition starts from the supplied partition;
+# every gate start converges exactly; and jax_online_exact ends on the same partition with the
+# same epoch count as numba_online_ls (an independent float64 implementation) in >= 118 of 120
+# paired starts, any exception being a verified fixed point. Then the precision-isolation test
+# every float64 H200 job runs.
+#
+# Grid, datasets and initialisations are the same as every other arm: 13,500 cells (3 d x 15 N
+# x 3 K x 100 datasets), 50 inits, no --dims/--n-values/--k-values restriction, and the flags of
+# run_bestof_jaxtime_h200.job (`--grid-only --no-epoch2`, KMEANS_CERT_MAX_ITERS=1000). --grid-only
+# changes nothing for these unswept impls (proportion = -1); --no-epoch2 leaves epoch2_mean_s NaN,
+# as in every float64 GPU table; their budget is MAX_ITERS = 10,000, which lands in cert_budget.
+# dataset_seed / init_seed take no scheme or impl argument, so these are the byte-identical
+# datasets and starts the other arms used.
+#
+# COST AND WALL TIME, estimated before the run from per-epoch times x numba online's epoch counts:
+# ~99 GPU-h (random_centroid) and ~86 GPU-h (random_partition) of epoch loop, plus ~6-13 GPU-h of
+# host-side data generation and scoring. Online Hartigan visits points one at a time, so an epoch
+# costs ~17-20 us per point at every d -- launch latency, not FLOPs (the gate prints the H200's
+# rate). numba_online_ls costs about the same in total, 112 core-h over the grid, but ran 64-way.
+# 4 GPUs x 24 h = 96 GPU-h per submission, so EXPECT TO RESUBMIT each task once; phase 2 then
+# runs in the second submission (random_partition may need a third for phase 2, since its phase 1
+# ends close to the limit). All shards progress through interleaved slices, so after a wall-time
+# stop the remainder is balanced and the same 4 GPUs fit. With the %1 throttle the two schemes run
+# back to back: roughly four 24 h submissions in all, resubmitted one scheme at a time.
+#
+# WALL-TIME WARNING (TERM at T-300 s): the script stops launching anything new and keeps waiting,
+# so the running shards write until Slurm kills them at the limit (the rows they finish are kept;
+# --resume redoes the cell each was in). Phase 2 is not started after a TERM.
+#
+# NEW FILE NAMES -- nothing earlier is touched: bestof_online_jax_{rc,rp}_part_<arrayjob>_<k>.csv
+# (phase 1) and bestof_lloydtime_{rc,rp}_part_<arrayjob>_<k>.csv (phase 2) in
+# hogwild_hartigan_tests/results/data/<scheme>/, archived to
+# hogwild_hartigan_tests/results/logs/online_h200_{rc,rp}_<arrayjob>/, log
+# bestof-online-h200-<arrayjob>_<task>.out.
+#
+# RESUME TRAPS.
+#  1. --resume keys on (impl, d, N, K, dataset_id) with NO init_scheme, so each glob sees ONLY its
+#     own scheme's and phase's files. Never widen it: if it can see the other scheme's files, every
+#     cell looks done and the task exits having computed nothing.
+#  2. Sharding is `i % num_shards` on the FULL task list. To resubmit after a crash (not a wall-time
+#     stop), first count the remaining cells per shard for the G GPUs you will request, or use
+#     --gpus=1 -- an idle GPU is cancelled by YCRC after 2 h.
+#
+#   sbatch hogwild_hartigan_tests/experiments/jobs/run_bestof_online_h200.job               # both schemes, one at a time
+#   sbatch --array=0 hogwild_hartigan_tests/experiments/jobs/run_bestof_online_h200.job     # resubmit random_centroid
+#   sbatch --array=1 hogwild_hartigan_tests/experiments/jobs/run_bestof_online_h200.job     # resubmit random_partition
+# Submit from the repository root. Re-submittable: --resume skips completed cells in both phases.
+set -e
+set -o pipefail
+REPO="${REPO:-$HOME/kmeans-paper-repo}"          # ---- EDIT if the repository lives elsewhere ----
+MB="$REPO/hogwild_hartigan_tests"; EXP="$MB/experiments"; DATA="$MB/results/data"
+cd "$REPO"
+
+case "$SLURM_ARRAY_TASK_ID" in
+    0) SCHEME=random_centroid;  TAG=rc
+       REF_ONLINE="$DATA/random_centroid/bestof_cpu_full.csv.gz" ;;
+    1) SCHEME=random_partition; TAG=rp
+       REF_ONLINE="$DATA/random_partition/bestof_rpart_cpu_26508322.csv.gz" ;;
+    *) echo "ERROR: unexpected array task '$SLURM_ARRAY_TASK_ID'"; exit 1 ;;
+esac
+OUT="$DATA/$SCHEME"; mkdir -p "$OUT"
+JOB="$SLURM_ARRAY_JOB_ID"
+echo "JOB=$JOB TASK=$SLURM_ARRAY_TASK_ID SCHEME=$SCHEME"; echo "NODE=$(hostname)"
+lscpu | grep -m1 "Model name" || true
+nvidia-smi --query-gpu=name,memory.total,compute_cap,driver_version --format=csv || true
+NGPU=$(nvidia-smi --list-gpus | wc -l); echo "visible GPUs: $NGPU"
+
+module load miniconda
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate kmeans-jax-gpu
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+       VECLIB_MAXIMUM_THREADS=1 NUMEXPR_NUM_THREADS=1 NUMBA_NUM_THREADS=1
+export XLA_PYTHON_CLIENT_MEM_FRACTION=0.7
+export JAX_ENABLE_X64=1                     # the float64 arm -- asserted by the gate
+export KMEANS_CERT_MAX_ITERS=1000           # as in run_bestof_jaxtime_h200.job; online/Lloyd rows carry MAX_ITERS
+export JAX_COMPILATION_CACHE_DIR="$HOME/.jax_cache"   # a symlink into scratch since 2026-09-12
+unset XLA_FLAGS
+unset KMEANS_SMOKE                          # sbatch exports the submitting shell; never the tiny grid
+cd "$REPO"
+
+# Code and library provenance, so the .out ties these rows to the code that made them.
+python -c "
+import jax, jaxlib, equinox, numba, numpy
+try:
+    import cryojax; cj = cryojax.__version__
+except Exception as e:
+    cj = f'? ({e})'
+print('jax', jax.__version__, '| jaxlib', jaxlib.__version__, '| equinox', equinox.__version__,
+      '| cryojax', cj, '| numba', numba.__version__, '| numpy', numpy.__version__)" || true
+md5sum "$EXP/bestof_init_benchmark.py" "$EXP/jax_streamed_hartigan.py" \
+       "$EXP/common_functions_for_streamed.py" "$EXP/_lloyd.py" \
+       "$EXP/_common_functions_for_minibatch.py" "$EXP/init_schemes.py" \
+       "$EXP/streamed_hartigan.py" "$EXP/jax_minibatch_hartigan.py" \
+       "$EXP/tests/gate_jax_online_exact.py" "$EXP/tests/test_fp64_precision_isolation.py" \
+       "$EXP/compare_bestof_rows.py" || true
+
+# ---- GATES ---------------------------------------------------------------------------------
+# JAX_PLATFORMS=cuda on the gate and on every shard (NOT job-wide: the precision test's workers
+# pin themselves to the CPU via setdefault): if CUDA fails to initialise in a process, JAX
+# raises instead of silently falling back to the CPU and timing there under the 'gpu' label.
+CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cuda python "$EXP/tests/gate_jax_online_exact.py" "$SCHEME"
+python "$EXP/tests/test_fp64_precision_isolation.py"
+
+# ---- archive + wall-time handling -----------------------------------------------------------
+P1="$OUT/bestof_online_jax_${TAG}_part"   # phase 1: jax_online_exact
+P2="$OUT/bestof_lloydtime_${TAG}_part"    # phase 2: jax_lloyd timing
+RUN_DIR="$MB/results/logs/online_h200_${TAG}_${JOB}"; mkdir -p "$RUN_DIR"
+NSHARD=$NGPU
+[ "$NSHARD" -ge 1 ] || { echo "ERROR: no GPU visible"; exit 1; }
+archive() {
+    for P in "$P1" "$P2"; do
+        for k in $(seq 0 $((NSHARD-1))); do
+            cp "${P}_${JOB}_${k}.csv" "$RUN_DIR"/ 2>/dev/null || true
+        done
+    done
+    echo "archived parts -> $RUN_DIR"
+}
+STOP=""
+trap archive EXIT
+trap 'STOP=1; echo "TERM received (wall time): no new phase will start; shards keep writing until the limit"; archive' TERM
+
+# ---- one phase: one shard per GPU, then coverage + comparison reports ------------------------
+run_phase() {     # $1 impl   $2 part-file prefix   $3 label   $4 reference files (may be empty)   $5 ref impl
+    local IMPL="$1" PREFIX="$2" LABEL="$3" REF="$4" REF_IMPL="$5"
+    echo; echo "=== $LABEL: $IMPL, FLOAT64, $SCHEME, $NSHARD shards ==="
+    set +e                                 # one shard dying must not kill the others
+    for k in $(seq 0 $((NSHARD-1))); do
+        PART="${PREFIX}_${JOB}_${k}.csv"
+        CUDA_VISIBLE_DEVICES=$k JAX_PLATFORMS=cuda python "$EXP/bestof_init_benchmark.py" \
+            --backend-group gpu --init-scheme "$SCHEME" --workers 1 \
+            --impls "$IMPL" --grid-only --no-epoch2 \
+            --shard "$k" --num-shards "$NSHARD" \
+            --resume "${PREFIX}_*.csv" \
+            --csv "$PART" > "$RUN_DIR/${LABEL}_shard_${k}.log" 2>&1 &
+        echo "launched $LABEL shard $k on GPU $k (pid $!) -> $PART"
+    done
+    until wait; do :; done                 # a TERM interrupts `wait`; keep waiting for the shards
+    set -e
+    archive
+    # Coverage across every submission's parts (non-fatal: a report, not a gate).
+    python - "$PREFIX" "$IMPL" <<'PYEOF' || true
+import csv, glob, sys
+prefix, impl = sys.argv[1], sys.argv[2]
+cells, rows, capped, empty = set(), 0, 0, 0
+for path in sorted(glob.glob(prefix + "_*.csv")):
+    with open(path, newline="") as fh:
+        for r in csv.DictReader(fh):
+            try:
+                key = (int(r["d"]), int(r["N"]), int(r["K"]), int(r["dataset_id"]))
+            except (KeyError, ValueError, TypeError):
+                continue                       # a truncated final line
+            if r["impl"] != impl:
+                continue
+            rows += 1
+            cells.add(key)
+            capped += r.get("capped_frac", "nan") not in ("nan", "0", "0.0")
+            empty += r.get("empty_frac", "nan") not in ("nan", "0", "0.0")
+print(f"COVERAGE {impl}: {len(cells)} / 13500 cells, {rows} rows, {rows - len(cells)} duplicate "
+      f"rows; cells with any capped start: {capped}; with any lost cluster: {empty}")
+PYEOF
+    # Quality against the reference implementation on the same cells (non-fatal report).
+    if [ -n "$REF" ]; then
+        python "$EXP/compare_bestof_rows.py" --new "${PREFIX}_*.csv" --ref "$REF" \
+            --pair "$IMPL:$REF_IMPL" --cols nmi_mean,nmi_at_min_sse,sse_min,n_iters_mean || true
+    fi
+}
+
+run_phase jax_online_exact "$P1" phase1_online "$REF_ONLINE" numba_online_ls
+if [ -n "$STOP" ]; then echo "phase 2 not started (wall-time warning during phase 1)"; exit 0; fi
+run_phase jax_lloyd        "$P2" phase2_lloyd  ""             jax_lloyd
+if [ -n "$STOP" ]; then echo "STOPPED BY WALL TIME during phase 2 -- resubmit this scheme"; exit 0; fi
+
+echo
+echo "DONE -- $SCHEME, H200, float64: phase 1 jax_online_exact, phase 2 jax_lloyd timing."
+echo "Slurm reports COMPLETED even if every shard died: check each $RUN_DIR/*_shard_*.log for a"
+echo "final 'DONE' (or 'nothing to do' on a fully resumed shard), and the two COVERAGE lines above"
+echo "(13,500 cells each, 0 duplicates), before believing it. The 'compare' lines should show"
+echo "jax_online_exact matching numba_online_ls in (almost) every cell."
+echo
+echo "MERGE each scheme and phase into its OWN table (never into the jax_mb_cert or CPU tables):"
+echo "  python $EXP/merge_bestof_csv.py $OUT/bestof_online_jax_${TAG}_f64.csv \\"
+echo "    $OUT/bestof_online_jax_${TAG}_part_*.csv"
+echo "  python $EXP/merge_bestof_csv.py $OUT/bestof_lloydtime_${TAG}_f64.csv \\"
+echo "    $OUT/bestof_lloydtime_${TAG}_part_*.csv"
+echo "!!! bestof_lloydtime_* shares EVERY key with the other jax_lloyd tables. Never concatenate"
+echo "    them (every merge keeps the first copy)."
